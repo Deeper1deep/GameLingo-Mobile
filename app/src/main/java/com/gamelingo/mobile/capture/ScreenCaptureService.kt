@@ -960,7 +960,10 @@ class ScreenCaptureService : Service() {
             }
             if (text.isEmpty()) return
 
-            if (settings.ignoreUnstableText && !stabilityTracker.offer(text)) return
+            if (settings.ignoreUnstableText && !stabilityTracker.offer(text)) {
+                TranslationSessionBus.onUnstableRejected()
+                return
+            }
             if (settings.dedupEnabled && !deduplicator.shouldDeliver(text)) return
 
             // Colours only for a line that is really being published (new

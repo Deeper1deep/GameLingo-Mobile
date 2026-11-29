@@ -261,6 +261,8 @@ object TranslationSessionBus {
         _translatedLine.value = null
         _translationFailure.value = null
         _notice.value = null
+        _lateResults.value = 0
+        _unstableRejected.value = 0
         _workerStatus.value = WorkerStatus()
     }
 
@@ -394,7 +396,12 @@ object TranslationSessionBus {
         } else {
             presence.acceptTranslation(original)
         }
-        if (!accepted) return false
+        if (!accepted) {
+            // Translated, but its source already left the screen or was replaced: not shown live (the
+            // history still gets it). Counted so a "short sentence never showed" report can be told apart.
+            _lateResults.update { it + 1 }
+            return false
+        }
         _translatedLine.value = TranslatedLine(
             original = original,
             translated = translated,
@@ -479,6 +486,20 @@ object TranslationSessionBus {
     }
 
     /** Latest translation-worker status (state, queue depth, recoveries). */
+    private val _lateResults = MutableStateFlow(0)
+
+    /** This session: translations that arrived after their line left the screen or was replaced (not shown live). */
+    val lateResults: StateFlow<Int> = _lateResults.asStateFlow()
+
+    private val _unstableRejected = MutableStateFlow(0)
+
+    /** This session: OCR readings of short text held back because they were not seen in consecutive captures. */
+    val unstableRejected: StateFlow<Int> = _unstableRejected.asStateFlow()
+
+    fun onUnstableRejected() {
+        _unstableRejected.update { it + 1 }
+    }
+
     private val _workerStatus = MutableStateFlow(WorkerStatus())
     val workerStatus: StateFlow<WorkerStatus> = _workerStatus.asStateFlow()
 
