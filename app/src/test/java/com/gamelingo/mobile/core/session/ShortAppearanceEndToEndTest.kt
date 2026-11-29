@@ -5,6 +5,8 @@ import com.gamelingo.mobile.core.text.TextStabilityTracker
 import com.gamelingo.mobile.translate.ProcessorOutcome
 import com.gamelingo.mobile.translate.TranslationWorker
 import java.util.concurrent.ConcurrentLinkedQueue
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -132,5 +134,59 @@ class ShortAppearanceEndToEndTest {
         assertTrue(history.isEmpty())
         assertEquals(2, TranslationSessionBus.unstableRejected.value)
         w.stop()
+    }
+
+    /** Mimics the overlay: collectLatest over the translated line, with the same hold helper. */
+    private fun kotlinx.coroutines.test.TestScope.overlayTimer(): kotlinx.coroutines.Job =
+        backgroundScope.launch(StandardTestDispatcher(testScheduler)) {
+            TranslationSessionBus.translatedLine.collectLatest { line -> if (line != null) TranslationSessionBus.holdLateLine(line) }
+        }
+
+    private fun late(id: Long, gen: Long) = TranslatedLine("old", "AR old", "e", false, 1L, id, gen, late = true)
+
+    @Test fun `the late timer hides exactly its own line after the display time`() = runTest {
+        overlayTimer(); runCurrent()
+        val gen = TranslationSessionBus.currentGeneration()
+        TranslationSessionBus.onNewLine("Behind you", 0L); val a = TranslationSessionBus.latestLine.value!!
+        TranslationSessionBus.onTextObserved("", 600L); TranslationSessionBus.onTextObserved("", 1_200L); TranslationSessionBus.onTextObserved("", 1_800L)
+        TranslationSessionBus.onTranslated("Behind you", "AR", "e", false, 0L, a.subtitleId, gen)
+        runCurrent()
+        assertTrue(TranslationSessionBus.translatedLine.value!!.late)
+        advanceTimeBy(2_400L); runCurrent()
+        assertNotNull(TranslationSessionBus.translatedLine.value)
+        advanceTimeBy(200L); runCurrent()
+        assertNull(TranslationSessionBus.translatedLine.value)
+    }
+
+    @Test fun `an old timer can never erase a newer translation`() = runTest {
+        overlayTimer(); runCurrent()
+        val gen = TranslationSessionBus.currentGeneration()
+        TranslationSessionBus.onNewLine("Behind you", 0L); val a = TranslationSessionBus.latestLine.value!!
+        TranslationSessionBus.onTextObserved("", 600L); TranslationSessionBus.onTextObserved("", 1_200L); TranslationSessionBus.onTextObserved("", 1_800L)
+        TranslationSessionBus.onTranslated("Behind you", "AR", "e", false, 0L, a.subtitleId, gen)
+        runCurrent()
+        advanceTimeBy(1_000L); runCurrent()
+        // a newer line appears and is translated before the old timer is due
+        TranslationSessionBus.onNewLine("We have to leave right now before it is too late", 2_000L)
+        val b = TranslationSessionBus.latestLine.value!!
+        TranslationSessionBus.onTranslated(b.text, "AR new", "e", false, 2_000L, b.subtitleId, gen)
+        runCurrent()
+        advanceTimeBy(5_000L); runCurrent()
+        assertEquals("AR new", TranslationSessionBus.translatedLine.value?.translated)
+        // even a timer that was NOT cancelled cannot remove it: the direct call checks flag, id and session
+        TranslationSessionBus.clearLateLine(a.subtitleId, gen)
+        assertEquals("AR new", TranslationSessionBus.translatedLine.value?.translated)
+    }
+
+    @Test fun `a session change stops the old late timer from touching the new session`() = runTest {
+        val oldGen = TranslationSessionBus.currentGeneration()
+        TranslationSessionBus.onSessionStopped(); TranslationSessionBus.onSessionStarted()
+        val newGen = TranslationSessionBus.currentGeneration()
+        assertTrue(newGen != oldGen)
+        TranslationSessionBus.onNewLine("New session line that is long enough", 0L); val n = TranslationSessionBus.latestLine.value!!
+        TranslationSessionBus.onTranslated(n.text, "AR fresh", "e", false, 0L, n.subtitleId, newGen)
+        // a late line object from the old session, same id space or not, is ignored
+        TranslationSessionBus.clearLateLine(late(n.subtitleId, oldGen).subtitleId, oldGen)
+        assertEquals("AR fresh", TranslationSessionBus.translatedLine.value?.translated)
     }
 }

@@ -29,3 +29,21 @@ fun PixelRect.translated(dx: Int, dy: Int): PixelRect =
  */
 fun meanKnownConfidence(values: List<Float>): Float? =
     values.filter { it > 0f }.takeIf { it.isNotEmpty() }?.average()?.toFloat()
+
+
+/**
+ * Confidence of what was actually read as the subtitle: only the blocks whose text is part of [finalText]
+ * count (a HUD block elsewhere in the frame must not vouch for the subtitle). The LOWEST known value is used,
+ * and null when no block matches or any matching block has no known confidence (the old two-capture rule then applies).
+ */
+fun confidenceOfText(blocks: List<RecognizedBlock>, finalText: String): Float? {
+    val target = com.gamelingo.mobile.core.text.TextNormalizer.comparisonKey(finalText)
+    if (target.isEmpty()) return null
+    val matching = blocks.filter {
+        val key = com.gamelingo.mobile.core.text.TextNormalizer.comparisonKey(it.text)
+        key.isNotEmpty() && target.contains(key)
+    }
+    if (matching.isEmpty()) return null
+    val values = matching.map { it.confidence ?: return null }
+    return values.minOrNull()
+}

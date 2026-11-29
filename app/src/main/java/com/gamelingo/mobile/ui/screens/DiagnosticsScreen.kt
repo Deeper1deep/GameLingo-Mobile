@@ -42,6 +42,8 @@ fun DiagnosticsScreen(liveClock: Boolean = true) {
     val workerStatus by TranslationSessionBus.workerStatus.collectAsStateWithLifecycle()
     val lateResults by TranslationSessionBus.lateResults.collectAsStateWithLifecycle()
     val lateShown by TranslationSessionBus.lateShown.collectAsStateWithLifecycle()
+    val confReadings by TranslationSessionBus.confidenceReadings.collectAsStateWithLifecycle()
+    val confKnown by TranslationSessionBus.confidenceKnown.collectAsStateWithLifecycle()
     val unstableRejected by TranslationSessionBus.unstableRejected.collectAsStateWithLifecycle()
     val sessionState by TranslationSessionBus.state.collectAsStateWithLifecycle()
 
@@ -139,6 +141,7 @@ fun DiagnosticsScreen(liveClock: Boolean = true) {
             HintText(stringResource(R.string.diag_lost_lines_fmt, workerStatus.lostLines))
             HintText(stringResource(R.string.diag_late_results_fmt, lateResults))
             HintText(stringResource(R.string.diag_late_shown_fmt, lateShown))
+            HintText(stringResource(R.string.diag_confidence_fmt, confKnown, confReadings))
             HintText(stringResource(R.string.diag_unstable_fmt, unstableRejected))
             workerStatus.lastProviderLimit?.let { limit ->
                 HintText(

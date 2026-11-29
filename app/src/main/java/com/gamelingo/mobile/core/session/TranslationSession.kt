@@ -268,6 +268,8 @@ object TranslationSessionBus {
         _notice.value = null
         _lateResults.value = 0
         _lateShown.value = 0
+        _confidenceReadings.value = 0
+        _confidenceKnown.value = 0
         _unstableRejected.value = 0
         _workerStatus.value = WorkerStatus()
     }
@@ -508,9 +510,36 @@ object TranslationSessionBus {
     val lateShown: StateFlow<Int> = _lateShown.asStateFlow()
 
     /** Hides a late translation once its display time is over (never anything newer). */
-    fun clearLateLine(subtitleId: Long) = synchronized(lifecycleLock) {
+    fun clearLateLine(subtitleId: Long, generation: Long = NO_ID) = synchronized(lifecycleLock) {
         val current = _translatedLine.value
-        if (current != null && current.late && current.subtitleId == subtitleId) _translatedLine.value = null
+        if (current != null && current.late && current.subtitleId == subtitleId &&
+            (generation == NO_ID || current.generation == generation)
+        ) {
+            _translatedLine.value = null
+        }
+    }
+
+    /**
+     * The overlay's timer for a late line: waits the display time, then hides exactly that line. It
+     * can never remove a newer translation (flag, id and session are all checked), and the collector
+     * cancels it when anything newer is emitted.
+     */
+    suspend fun holdLateLine(line: TranslatedLine) {
+        if (!line.late) return
+        kotlinx.coroutines.delay(LATE_DISPLAY_MS)
+        clearLateLine(line.subtitleId, line.generation)
+    }
+
+    private val _confidenceReadings = MutableStateFlow(0)
+    private val _confidenceKnown = MutableStateFlow(0)
+
+    /** This session: readings that reached the stability gate, and how many carried a known OCR confidence. */
+    val confidenceReadings: StateFlow<Int> = _confidenceReadings.asStateFlow()
+    val confidenceKnown: StateFlow<Int> = _confidenceKnown.asStateFlow()
+
+    fun onConfidenceSample(known: Boolean) {
+        _confidenceReadings.update { it + 1 }
+        if (known) _confidenceKnown.update { it + 1 }
     }
 
     private val _unstableRejected = MutableStateFlow(0)

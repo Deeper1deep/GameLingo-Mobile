@@ -960,7 +960,8 @@ class ScreenCaptureService : Service() {
             }
             if (text.isEmpty()) return
 
-            val readConfidence = com.gamelingo.mobile.core.capture.meanKnownConfidence(shiftedBlocks.mapNotNull { it.confidence })
+            val readConfidence = com.gamelingo.mobile.core.capture.confidenceOfText(shiftedBlocks, text)
+            TranslationSessionBus.onConfidenceSample(readConfidence != null)
             if (settings.ignoreUnstableText && !stabilityTracker.offer(text, readConfidence)) {
                 TranslationSessionBus.onUnstableRejected()
                 return

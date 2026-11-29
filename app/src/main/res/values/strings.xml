@@ -124,6 +124,7 @@
     <string name="diag_requests_minute_fmt">محاولات اتصال بالخدمة في آخر دقيقة (دلوقتي، الحد الداخلي عندنا %2$d): %1$d</string>
     <string name="diag_late_results_fmt">ترجمات وصلت بعد ما الجملة اختفت أو اتبدلت بغيرها (من أول الجلسة، ما اتعرضتش على الشاشة بس اتحفظت في السجل): %1$d</string>
     <string name="diag_late_shown_fmt">ترجمات اتعرضت متأخر لحظات بعد ما الجملة اختفت (من أول الجلسة، من غير ما يكون فيه سطر أحدث): %1$d</string>
+    <string name="diag_confidence_fmt">قراءات OCR فيها درجة ثقة معروفة (من أول الجلسة): %1$d من %2$d</string>
     <string name="diag_unstable_fmt">قراءات نص قصير اتأجلت لأنها ما اتكررتش في لقطتين ورا بعض (من أول الجلسة، الجملة اللي بتظهر لحظة ممكن ما تتلقطش خالص): %1$d</string>
     <string name="diag_lost_lines_fmt">جمل اتحفظت بأصلها من غير ترجمة (من أول الجلسة): %1$d</string>
     <string name="overlay_notice_fell_back_local">الترجمة الأونلاين مش متاحة دلوقتي، شغالين بالترجمة المحلية</string>

@@ -341,10 +341,7 @@ class OverlayService : Service() {
                     )
                     PipelineTiming.endToEnd("overlay_displayed", line.capturedAtMillis)
                 }
-                if (line != null && line.late) {
-                    kotlinx.coroutines.delay(TranslationSessionBus.LATE_DISPLAY_MS)
-                    TranslationSessionBus.clearLateLine(line.subtitleId)
-                }
+                if (line != null) TranslationSessionBus.holdLateLine(line)
             }
         }
         serviceScope.launch {
