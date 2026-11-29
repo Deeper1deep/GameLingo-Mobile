@@ -104,6 +104,11 @@ class TranslationWorker(
     /** Above this many requests per minute, lines are gathered for [coalesceWindowMs] before each send. */
     private val softRequestsPerMinute: Int = DEFAULT_SOFT_REQUESTS_PER_MINUTE,
     private val coalesceWindowMs: Long = DEFAULT_COALESCE_WINDOW_MS,
+    /**
+     * Hard budget: at or above this many real requests in the last minute nothing is sent; lines keep
+     * queueing (bounded) and go out together as soon as the minute has room. Delay only, nothing skipped.
+     */
+    private val hardRequestsPerMinute: Int = DEFAULT_HARD_REQUESTS_PER_MINUTE,
     private val maxBatchLines: Int = BatchFormat.MAX_LINES,
     private val maxBatchChars: Int = BatchFormat.MAX_CHARS,
     /**
@@ -280,6 +285,18 @@ class TranslationWorker(
                             cooldownUntilMillis = now() + coolMs,
                         )
                         delay(minOf(coolMs, WAIT_SLICE_MS))
+                        continue
+                    }
+                    // The wait is over (or there never was one): the state must not keep claiming a rate limit.
+                    if (status.state == RequestState.RATE_LIMITED) {
+                        updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L)
+                    }
+                    // Hard budget: stay under the provider's per-minute request limit instead of finding it
+                    // with a rejection. The line goes back to the front and the queue keeps filling.
+                    if (recentOnlineRequests() >= hardRequestsPerMinute) {
+                        synchronized(queueLock) { queue.addFirst(request) }
+                        lastProgressAtMillis = now()
+                        delay(WAIT_SLICE_MS)
                         continue
                     }
                     // Close to the request budget: gather waiting lines for a moment so
@@ -663,6 +680,10 @@ class TranslationWorker(
         // lines are gathered for the window below before each send.
         const val DEFAULT_SOFT_REQUESTS_PER_MINUTE = 10
         const val DEFAULT_COALESCE_WINDOW_MS = 5_000L
+
+        // Assumption (same source as above): the free tier allows 15 requests per minute. Staying at 12
+        // leaves room for the single-line redo of a doubtful batch entry, which also counts.
+        const val DEFAULT_HARD_REQUESTS_PER_MINUTE = 12
         const val DEFAULT_QUEUE_CAPACITY = 16
         const val DEFAULT_DEDUP_WINDOW_MS = 2_000L
         const val DEFAULT_WATCHDOG_INTERVAL_MS = 5_000L

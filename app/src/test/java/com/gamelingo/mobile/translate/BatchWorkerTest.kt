@@ -173,4 +173,39 @@ class BatchWorkerTest {
         assertEquals(listOf(listOf("a", "b")), batches.toList())
         w.stop()
     }
+
+    @Test fun `at the hard request budget nothing is sent and nothing is dropped, then one request carries the backlog`() = runTest {
+        val singles = ConcurrentLinkedQueue<String>()
+        val batches = ConcurrentLinkedQueue<List<String>>()
+        val lost = ConcurrentLinkedQueue<Pair<String, String>>()
+        // The minute window frees up at 20 s.
+        val w = worker(singles, batches, lost = lost, recent = { if (testScheduler.currentTime < 20_000L) 12 else 3 })
+        w.start()
+        listOf("a", "b", "c").forEachIndexed { i, t -> w.enqueue(t, i.toLong(), subtitleId = i + 1L, generation = 1) }
+        runCurrent()
+        advanceTimeBy(15_000L)
+        runCurrent()
+        assertTrue("nothing leaves while the budget is spent", singles.isEmpty() && batches.isEmpty())
+        assertTrue(lost.isEmpty())
+        assertEquals(3, w.currentStatus().queueDepth + 1)
+        advanceTimeBy(12_000L)
+        runCurrent()
+        assertEquals(listOf(listOf("a", "b", "c")), batches.toList())
+        assertTrue(lost.isEmpty())
+        w.stop()
+    }
+
+    @Test fun `after the provider wait ends the state no longer reads as rate limited`() = runTest {
+        val singles = ConcurrentLinkedQueue<String>()
+        val batches = ConcurrentLinkedQueue<List<String>>()
+        val w = worker(singles, batches, cooldown = { (10_000L - testScheduler.currentTime).coerceAtLeast(0L) }, recent = { if (testScheduler.currentTime < 40_000L) 12 else 0 })
+        w.start()
+        w.enqueue("a", 0, subtitleId = 1, generation = 1)
+        runCurrent()
+        assertEquals(RequestState.RATE_LIMITED, w.currentStatus().state)
+        advanceTimeBy(12_000L)
+        runCurrent()
+        assertEquals(RequestState.QUEUED, w.currentStatus().state)
+        w.stop()
+    }
 }
