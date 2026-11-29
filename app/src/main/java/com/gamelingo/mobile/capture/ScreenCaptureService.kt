@@ -960,7 +960,12 @@ class ScreenCaptureService : Service() {
             }
             if (text.isEmpty()) return
 
-            if (settings.ignoreUnstableText && !stabilityTracker.offer(text)) return
+            val readConfidence = com.gamelingo.mobile.core.capture.confidenceOfText(shiftedBlocks, text)
+            TranslationSessionBus.onConfidenceSample(readConfidence != null)
+            if (settings.ignoreUnstableText && !stabilityTracker.offer(text, readConfidence)) {
+                TranslationSessionBus.onUnstableRejected()
+                return
+            }
             if (settings.dedupEnabled && !deduplicator.shouldDeliver(text)) return
 
             // Colours only for a line that is really being published (new

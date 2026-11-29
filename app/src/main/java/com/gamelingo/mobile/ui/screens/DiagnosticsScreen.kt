@@ -40,6 +40,11 @@ import kotlinx.coroutines.delay
 @Composable
 fun DiagnosticsScreen(liveClock: Boolean = true) {
     val workerStatus by TranslationSessionBus.workerStatus.collectAsStateWithLifecycle()
+    val lateResults by TranslationSessionBus.lateResults.collectAsStateWithLifecycle()
+    val lateShown by TranslationSessionBus.lateShown.collectAsStateWithLifecycle()
+    val confReadings by TranslationSessionBus.confidenceReadings.collectAsStateWithLifecycle()
+    val confKnown by TranslationSessionBus.confidenceKnown.collectAsStateWithLifecycle()
+    val unstableRejected by TranslationSessionBus.unstableRejected.collectAsStateWithLifecycle()
     val sessionState by TranslationSessionBus.state.collectAsStateWithLifecycle()
 
     // Snapshot + clock tick: ages re-render once per second while visible.
@@ -131,9 +136,13 @@ fun DiagnosticsScreen(liveClock: Boolean = true) {
             workerStatus.lastError?.let { error ->
                 HintText(stringResource(R.string.diag_last_error_fmt, error))
             }
-            HintText(stringResource(R.string.diag_requests_minute_fmt, workerStatus.onlineRequestsLastMinute))
+            HintText(stringResource(R.string.diag_requests_minute_fmt, workerStatus.onlineRequestsLastMinute, com.gamelingo.mobile.translate.OnlineRequestGate.DEFAULT_MAX_REQUESTS_PER_MINUTE))
             HintText(stringResource(R.string.diag_batch_fmt, workerStatus.batchesSent, workerStatus.batchedLines))
             HintText(stringResource(R.string.diag_lost_lines_fmt, workerStatus.lostLines))
+            HintText(stringResource(R.string.diag_late_results_fmt, lateResults))
+            HintText(stringResource(R.string.diag_late_shown_fmt, lateShown))
+            HintText(stringResource(R.string.diag_confidence_fmt, confKnown, confReadings))
+            HintText(stringResource(R.string.diag_unstable_fmt, unstableRejected))
             workerStatus.lastProviderLimit?.let { limit ->
                 HintText(
                     stringResource(

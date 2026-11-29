@@ -51,6 +51,7 @@ class TextPresenceTracker(
     private var activeText: String? = null
     private var activeId: Long = NO_SUBTITLE
     private var nextId: Long = 0L
+    private var lastClearedId: Long = NO_SUBTITLE
     private var activeKey: String = ""
     private var shown = false
     private var lastSeenAt = 0L
@@ -102,6 +103,15 @@ class TextPresenceTracker(
         lastVerifiedAt = nowMs
         return activeId
     }
+
+    /**
+     * A result for a line whose source already left the screen. It may still be shown briefly ONLY
+     * when nothing is tracked now and no newer line was ever published: so it can never sit over
+     * unrelated newer text. Same-session only (reset forgets it).
+     */
+    @Synchronized
+    fun acceptLate(subtitleId: Long): Boolean =
+        subtitleId != NO_SUBTITLE && activeText == null && subtitleId == nextId && subtitleId == lastClearedId
 
     /** Marks [subtitleId]'s translation as shown. @return false if it is no longer active. */
     @Synchronized
@@ -185,6 +195,7 @@ class TextPresenceTracker(
 
     @Synchronized
     fun reset() {
+        lastClearedId = NO_SUBTITLE
         activeText = null
         activeId = NO_SUBTITLE
         activeKey = ""
@@ -208,6 +219,7 @@ class TextPresenceTracker(
     private fun clear(): Decision {
         val original = activeText ?: return Decision.None
         val id = activeId
+        lastClearedId = id
         activeText = null
         activeId = NO_SUBTITLE
         activeKey = ""

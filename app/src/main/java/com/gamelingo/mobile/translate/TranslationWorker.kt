@@ -104,6 +104,11 @@ class TranslationWorker(
     /** Above this many requests per minute, lines are gathered for [coalesceWindowMs] before each send. */
     private val softRequestsPerMinute: Int = DEFAULT_SOFT_REQUESTS_PER_MINUTE,
     private val coalesceWindowMs: Long = DEFAULT_COALESCE_WINDOW_MS,
+    /**
+     * Hard budget: at or above this many real requests in the last minute nothing is sent; lines keep
+     * queueing (bounded) and go out together as soon as the minute has room. Delay only, nothing skipped.
+     */
+    private val hardRequestsPerMinute: Int = OnlineRequestGate.DEFAULT_MAX_REQUESTS_PER_MINUTE,
     private val maxBatchLines: Int = BatchFormat.MAX_LINES,
     private val maxBatchChars: Int = BatchFormat.MAX_CHARS,
     /**
@@ -282,6 +287,18 @@ class TranslationWorker(
                         delay(minOf(coolMs, WAIT_SLICE_MS))
                         continue
                     }
+                    // The wait is over (or there never was one): the state must not keep claiming a rate limit.
+                    if (status.state == RequestState.RATE_LIMITED) {
+                        updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L)
+                    }
+                    // Hard budget: stay under the provider's per-minute request limit instead of finding it
+                    // with a rejection. The line goes back to the front and the queue keeps filling.
+                    if (recentOnlineRequests() >= hardRequestsPerMinute) {
+                        synchronized(queueLock) { queue.addFirst(request) }
+                        lastProgressAtMillis = now()
+                        delay(WAIT_SLICE_MS)
+                        continue
+                    }
                     // Close to the request budget: gather waiting lines for a moment so
                     // one request carries more of them (delay only, nothing skipped).
                     if (recentOnlineRequests() >= softRequestsPerMinute) {
@@ -351,6 +368,14 @@ class TranslationWorker(
                             lastProviderLimit = code + hint,
                             lastProviderLimitAtMillis = now(),
                         )
+                    }
+                    val ownBudget = (error as? QuotaExceededException)?.localBudget == true
+                    if (ownBudget) {
+                        // Our own per-minute pacing, not a provider limit: wait without a rate-limit state.
+                        updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
+                        requeueFront(listOf(request), countAttempt = false)
+                        delay(minOf(maxOf(error.retryAfterMs ?: WAIT_SLICE_MS, 1L), WAIT_SLICE_MS))
+                        continue
                     }
                     updateStatus(
                         state,
@@ -432,7 +457,7 @@ class TranslationWorker(
                     maxOf(cooldownRemainingMs(), it.retryAfterMs ?: 0L)
                 } ?: 0L
                 if (error is QuotaExceededException) recordRealLimit(error, code)
-                updateStatus(
+                if (!((error as? QuotaExceededException)?.localBudget == true)) updateStatus(
                     state,
                     activeRequestId = null,
                     error = code,
@@ -442,7 +467,14 @@ class TranslationWorker(
                         else -> now() + waitMs
                     },
                 )
-                if (result.retry.isNotEmpty() && RetryAfter.isIndefinite(waitMs)) markLost(result.retry, REASON_FAILED)
+                val localBudget = (error as? QuotaExceededException)?.localBudget == true
+                if (localBudget) {
+                    // Our own pacing, not a provider limit: the lines wait again, no attempt is used up and no
+                    // rate-limit state is shown. The budget check at the top of the loop holds them.
+                    updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
+                    requeueFront(result.retry, countAttempt = false)
+                    delay(minOf(maxOf((error as QuotaExceededException).retryAfterMs ?: WAIT_SLICE_MS, 1L), WAIT_SLICE_MS))
+                } else if (result.retry.isNotEmpty() && RetryAfter.isIndefinite(waitMs)) markLost(result.retry, REASON_FAILED)
                 else if (result.retry.isNotEmpty()) requeueFront(result.retry)
             }
             if (result.lost.isNotEmpty()) markLost(result.lost, REASON_FAILED)
@@ -455,10 +487,11 @@ class TranslationWorker(
     }
 
     /** Puts lines deferred by a rate limit back at the FRONT, in order. A line is retried a bounded number of times. */
-    private fun requeueFront(lines: List<QueuedRequest>) {
+    private fun requeueFront(lines: List<QueuedRequest>, countAttempt: Boolean = true) {
         val keep = ArrayList<QueuedRequest>()
         for (line in lines) {
-            if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RETRIES) else keep.add(line.copy(attempts = line.attempts + 1))
+            if (!countAttempt) keep.add(line)
+            else if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RETRIES) else keep.add(line.copy(attempts = line.attempts + 1))
         }
         synchronized(queueLock) { keep.asReversed().forEach { queue.addFirst(it) } }
         wakeup.trySend(Unit)
@@ -474,7 +507,7 @@ class TranslationWorker(
     }
 
     private fun recordRealLimit(error: QuotaExceededException, code: String) {
-        if (error.fromCooldown) return
+        if (error.fromCooldown || error.localBudget) return
         val hint = error.retryAfterMs?.takeIf { !RetryAfter.isIndefinite(it) }?.let { "/wait=${it / 1_000L}s" }.orEmpty()
         status = status.copy(lastProviderLimit = code + hint, lastProviderLimitAtMillis = now())
     }
@@ -663,6 +696,7 @@ class TranslationWorker(
         // lines are gathered for the window below before each send.
         const val DEFAULT_SOFT_REQUESTS_PER_MINUTE = 10
         const val DEFAULT_COALESCE_WINDOW_MS = 5_000L
+
         const val DEFAULT_QUEUE_CAPACITY = 16
         const val DEFAULT_DEDUP_WINDOW_MS = 2_000L
         const val DEFAULT_WATCHDOG_INTERVAL_MS = 5_000L

@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import android.app.Service
 
@@ -303,7 +304,7 @@ class OverlayService : Service() {
             }
         }
         serviceScope.launch {
-            TranslationSessionBus.translatedLine.collect { line ->
+            TranslationSessionBus.translatedLine.collectLatest { line ->
                 if (line == null) {
                     // The source text left the screen (or the session ended):
                     // clear the content. The initial null before any line is
@@ -325,7 +326,7 @@ class OverlayService : Service() {
                     if (!Settings.canDrawOverlays(this@OverlayService)) {
                         TranslationSessionBus.onSessionError(SessionError.OVERLAY_PERMISSION_LOST)
                         stopSelf()
-                        return@collect
+                        return@collectLatest
                     }
                     sourceBox = line.sourceBox
                     reposition()
@@ -340,13 +341,19 @@ class OverlayService : Service() {
                     )
                     PipelineTiming.endToEnd("overlay_displayed", line.capturedAtMillis)
                 }
+                if (line != null) TranslationSessionBus.holdLateLine(line)
             }
         }
         serviceScope.launch {
-            TranslationSessionBus.workerStatus.collect { worker ->
+            TranslationSessionBus.workerStatus.collectLatest { worker ->
                 val waiting = worker.waitingOnRateLimit()
                 if (uiState.value.rateLimitWaiting != waiting) {
                     uiState.value = uiState.value.copy(rateLimitWaiting = waiting)
+                }
+                // The wait ending is not a status change: re-evaluate when it is due, so the banner cannot outlive it.
+                if (waiting && worker.cooldownUntilMillis != Long.MAX_VALUE) {
+                    kotlinx.coroutines.delay((worker.cooldownUntilMillis - System.currentTimeMillis()).coerceAtLeast(0L) + 100L)
+                    if (uiState.value.rateLimitWaiting) uiState.value = uiState.value.copy(rateLimitWaiting = false)
                 }
             }
         }

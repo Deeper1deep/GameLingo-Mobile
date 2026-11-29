@@ -194,4 +194,22 @@ class TranslationSessionBusTest {
         val line = TranslationSessionBus.latestLine.value!!
         assertTrue(!TranslationSessionBus.onTranslated("Hello", "مرحبا", "e", false, 1_000L, line.subtitleId, 999_999L))
     }
+
+    @Test
+    fun `a translation that arrives after its line left or was replaced is counted, not shown`() {
+        TranslationSessionBus.onSessionStarted()
+        TranslationSessionBus.onNewLine("First short line", 1L)
+        val first = TranslationSessionBus.latestLine.value!!
+        // A newer line replaces it before the first result arrives.
+        TranslationSessionBus.onNewLine("Second short line", 2L)
+        val shown = TranslationSessionBus.onTranslated(
+            "First short line", "x", "e", false, 1L, first.subtitleId, first.generation,
+        )
+        assertEquals(false, shown)
+        assertEquals(1, TranslationSessionBus.lateResults.value)
+        TranslationSessionBus.onUnstableRejected()
+        assertEquals(1, TranslationSessionBus.unstableRejected.value)
+        TranslationSessionBus.onSessionStopped()
+        assertEquals(0, TranslationSessionBus.lateResults.value)
+    }
 }

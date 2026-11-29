@@ -25,6 +25,11 @@ class OnlineRequestGate(
     var now: () -> Long = { System.currentTimeMillis() },
     /** Extra random delay in [0, bound]; tests inject { 0 }. */
     var jitter: (Long) -> Long = { bound -> if (bound <= 0L) 0L else (0L..bound).random() },
+    /**
+     * Admission budget: real network attempts allowed per rolling minute, for EVERY caller (batch,
+     * single line, redo, retry, connection test). Provisional and conservative, not a verified quota.
+     */
+    private val maxRequestsPerMinute: Int = DEFAULT_MAX_REQUESTS_PER_MINUTE,
 ) {
     private val permits = Semaphore(maxConcurrent)
     private val cooldownUntil = AtomicLong(0L)
@@ -44,7 +49,22 @@ class OnlineRequestGate(
         starts.count { it >= cutoff }
     }
 
-    private fun recordStart() = synchronized(starts) { starts.addLast(now()) }
+    /**
+     * Atomic admission: counts the attempt in the same step that checks the budget, so concurrent
+     * callers can never both take the last slot. Returns 0 when admitted, else the milliseconds
+     * until the oldest attempt leaves the minute.
+     */
+    private fun admit(): Long = synchronized(starts) {
+        val t = now()
+        while (starts.isNotEmpty() && starts.peekFirst() < t - START_WINDOW_MS) starts.pollFirst()
+        val inMinute = starts.count { it >= t - BUDGET_WINDOW_MS }
+        if (inMinute >= maxRequestsPerMinute) {
+            val oldest = starts.first { it >= t - BUDGET_WINDOW_MS }
+            return@synchronized (oldest + BUDGET_WINDOW_MS - t).coerceAtLeast(1L)
+        }
+        starts.addLast(t)
+        0L
+    }
 
     /** Highest number of simultaneous requests seen (diagnostics and tests). */
     val peakInFlight = AtomicInteger(0)
@@ -64,7 +84,15 @@ class OnlineRequestGate(
             // A request that waited for a permit must re-check: the call ahead
             // of it may just have been rate limited.
             throwIfCoolingDown()
-            recordStart()
+            val budgetWait = admit()
+            if (budgetWait > 0L) {
+                throw QuotaExceededException(
+                    "request budget for this minute is used up",
+                    retryAfterMs = budgetWait,
+                    fromCooldown = true,
+                    localBudget = true,
+                )
+            }
             val running = inFlight.incrementAndGet()
             peakInFlight.accumulateAndGet(running) { a, b -> maxOf(a, b) }
             try {
@@ -140,6 +168,10 @@ class OnlineRequestGate(
         const val BASE_BACKOFF_MS = 15_000L
         const val MAX_BACKOFF_MS = 300_000L
         private const val START_WINDOW_MS = 120_000L
+        private const val BUDGET_WINDOW_MS = 60_000L
+
+        /** Provisional, conservative choice under the assumed free-tier 15 per minute; not verified. */
+        const val DEFAULT_MAX_REQUESTS_PER_MINUTE = 12
         private const val JITTER_DIVISOR = 10L
 
         /** The process-wide gate the real engine uses. */

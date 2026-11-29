@@ -72,7 +72,7 @@ object RetryAfter {
 object TranslationErrorCode {
     fun of(error: Throwable): String = when (error) {
         is QuotaExceededException -> buildString {
-            append(if (error.fromCooldown) "QUOTA_COOLDOWN" else "QUOTA_429")
+            append(if (error.localBudget) "LOCAL_BUDGET" else if (error.fromCooldown) "QUOTA_COOLDOWN" else "QUOTA_429")
             error.provider.status?.let { append('/').append(it) }
             error.provider.quotaId?.let { append('/').append(it) }
         }

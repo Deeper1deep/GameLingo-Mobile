@@ -21,6 +21,8 @@ class QuotaExceededException(
     val provider: ProviderErrorInfo = ProviderErrorInfo(),
     /** True when the local cooldown refused the call and no request was sent. */
     val fromCooldown: Boolean = false,
+    /** True when the app's own per-minute request budget refused the call: no request was sent, the provider did not limit anything. */
+    val localBudget: Boolean = false,
 ) : IOException(message)
 
 /** The provider is temporarily unavailable (HTTP 5xx). */
