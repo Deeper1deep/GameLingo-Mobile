@@ -223,7 +223,7 @@ class BatchWorkerTest {
         w.start()
         listOf("a", "b").forEachIndexed { i, t -> w.enqueue(t, i.toLong(), subtitleId = i + 1L, generation = 1) }
         runCurrent()
-        advanceTimeBy(5_000L)
+        advanceTimeBy(12_000L)
         runCurrent()
         // More refusals than the per-line attempt limit (6): the lines are still there, none lost.
         assertTrue(lost.isEmpty())

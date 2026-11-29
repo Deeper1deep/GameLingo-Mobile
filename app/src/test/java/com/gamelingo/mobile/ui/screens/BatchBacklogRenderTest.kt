@@ -84,7 +84,7 @@ class BatchBacklogRenderTest {
         themed { DiagnosticsScreen(liveClock = false) }
         rule.onNodeWithText(ctx.getString(R.string.diag_lost_lines_fmt, 3)).performScrollTo().assertIsDisplayed()
         rule.onNodeWithText(ctx.getString(R.string.diag_batch_fmt, 4, 17)).performScrollTo().assertIsDisplayed()
-        rule.onNodeWithText(ctx.getString(R.string.diag_requests_minute_fmt, 9)).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText(ctx.getString(R.string.diag_requests_minute_fmt, 9, com.gamelingo.mobile.translate.OnlineRequestGate.DEFAULT_MAX_REQUESTS_PER_MINUTE)).performScrollTo().assertIsDisplayed()
         shot("BATCH_DIAG_PNG")
         TranslationSessionBus.onSessionStopped()
         TranslationSessionBus.onWorkerStatus(WorkerStatus())
