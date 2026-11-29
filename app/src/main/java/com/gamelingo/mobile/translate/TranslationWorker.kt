@@ -374,6 +374,7 @@ class TranslationWorker(
                         // Our own per-minute pacing, not a provider limit: wait without a rate-limit state.
                         updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
                         requeueFront(listOf(request), countAttempt = false)
+                        delay(minOf(maxOf(error.retryAfterMs ?: WAIT_SLICE_MS, 1L), WAIT_SLICE_MS))
                         continue
                     }
                     updateStatus(
@@ -472,6 +473,7 @@ class TranslationWorker(
                     // rate-limit state is shown. The budget check at the top of the loop holds them.
                     updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
                     requeueFront(result.retry, countAttempt = false)
+                    delay(minOf(maxOf((error as QuotaExceededException).retryAfterMs ?: WAIT_SLICE_MS, 1L), WAIT_SLICE_MS))
                 } else if (result.retry.isNotEmpty() && RetryAfter.isIndefinite(waitMs)) markLost(result.retry, REASON_FAILED)
                 else if (result.retry.isNotEmpty()) requeueFront(result.retry)
             }

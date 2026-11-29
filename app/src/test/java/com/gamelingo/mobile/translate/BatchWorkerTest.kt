@@ -255,6 +255,10 @@ class BatchWorkerTest {
         w.enqueue("only", 0, subtitleId = 1, generation = 1)
         runCurrent()
         assertTrue(w.currentStatus().state != RequestState.RATE_LIMITED)
+        advanceTimeBy(12_000L)
+        runCurrent()
+        assertEquals(8, singles.size)
+        assertEquals(RequestState.SUCCESS, w.currentStatus().state)
         assertEquals(0, w.currentStatus().lostLines)
         w.stop()
     }
