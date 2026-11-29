@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import android.app.Service
 
@@ -343,10 +344,15 @@ class OverlayService : Service() {
             }
         }
         serviceScope.launch {
-            TranslationSessionBus.workerStatus.collect { worker ->
+            TranslationSessionBus.workerStatus.collectLatest { worker ->
                 val waiting = worker.waitingOnRateLimit()
                 if (uiState.value.rateLimitWaiting != waiting) {
                     uiState.value = uiState.value.copy(rateLimitWaiting = waiting)
+                }
+                // The wait ending is not a status change: re-evaluate when it is due, so the banner cannot outlive it.
+                if (waiting && worker.cooldownUntilMillis != Long.MAX_VALUE) {
+                    kotlinx.coroutines.delay((worker.cooldownUntilMillis - System.currentTimeMillis()).coerceAtLeast(0L) + 100L)
+                    if (uiState.value.rateLimitWaiting) uiState.value = uiState.value.copy(rateLimitWaiting = false)
                 }
             }
         }

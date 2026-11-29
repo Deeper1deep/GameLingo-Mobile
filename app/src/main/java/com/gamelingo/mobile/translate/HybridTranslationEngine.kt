@@ -196,6 +196,8 @@ class HybridTranslationEngine @Inject constructor(
      */
     private fun coolDownOnlineIfNeeded(error: Throwable?) {
         if (error !is QuotaExceededException && error !is ProviderUnavailableException) return
+        // The app's own budget refusal says nothing about the provider: no online cooldown for it.
+        if (error is QuotaExceededException && error.localBudget) return
         val hintMs = (error as? QuotaExceededException)?.retryAfterMs ?: 0L
         val wait = maxOf(cooldownMs, hintMs)
         val until = now() + wait

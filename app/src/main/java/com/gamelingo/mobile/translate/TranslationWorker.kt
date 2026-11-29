@@ -108,7 +108,7 @@ class TranslationWorker(
      * Hard budget: at or above this many real requests in the last minute nothing is sent; lines keep
      * queueing (bounded) and go out together as soon as the minute has room. Delay only, nothing skipped.
      */
-    private val hardRequestsPerMinute: Int = DEFAULT_HARD_REQUESTS_PER_MINUTE,
+    private val hardRequestsPerMinute: Int = OnlineRequestGate.DEFAULT_MAX_REQUESTS_PER_MINUTE,
     private val maxBatchLines: Int = BatchFormat.MAX_LINES,
     private val maxBatchChars: Int = BatchFormat.MAX_CHARS,
     /**
@@ -369,6 +369,13 @@ class TranslationWorker(
                             lastProviderLimitAtMillis = now(),
                         )
                     }
+                    val ownBudget = (error as? QuotaExceededException)?.localBudget == true
+                    if (ownBudget) {
+                        // Our own per-minute pacing, not a provider limit: wait without a rate-limit state.
+                        updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
+                        requeueFront(listOf(request), countAttempt = false)
+                        continue
+                    }
                     updateStatus(
                         state,
                         activeRequestId = null,
@@ -449,7 +456,7 @@ class TranslationWorker(
                     maxOf(cooldownRemainingMs(), it.retryAfterMs ?: 0L)
                 } ?: 0L
                 if (error is QuotaExceededException) recordRealLimit(error, code)
-                updateStatus(
+                if (!((error as? QuotaExceededException)?.localBudget == true)) updateStatus(
                     state,
                     activeRequestId = null,
                     error = code,
@@ -459,7 +466,13 @@ class TranslationWorker(
                         else -> now() + waitMs
                     },
                 )
-                if (result.retry.isNotEmpty() && RetryAfter.isIndefinite(waitMs)) markLost(result.retry, REASON_FAILED)
+                val localBudget = (error as? QuotaExceededException)?.localBudget == true
+                if (localBudget) {
+                    // Our own pacing, not a provider limit: the lines wait again, no attempt is used up and no
+                    // rate-limit state is shown. The budget check at the top of the loop holds them.
+                    updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
+                    requeueFront(result.retry, countAttempt = false)
+                } else if (result.retry.isNotEmpty() && RetryAfter.isIndefinite(waitMs)) markLost(result.retry, REASON_FAILED)
                 else if (result.retry.isNotEmpty()) requeueFront(result.retry)
             }
             if (result.lost.isNotEmpty()) markLost(result.lost, REASON_FAILED)
@@ -472,10 +485,11 @@ class TranslationWorker(
     }
 
     /** Puts lines deferred by a rate limit back at the FRONT, in order. A line is retried a bounded number of times. */
-    private fun requeueFront(lines: List<QueuedRequest>) {
+    private fun requeueFront(lines: List<QueuedRequest>, countAttempt: Boolean = true) {
         val keep = ArrayList<QueuedRequest>()
         for (line in lines) {
-            if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RETRIES) else keep.add(line.copy(attempts = line.attempts + 1))
+            if (!countAttempt) keep.add(line)
+            else if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RETRIES) else keep.add(line.copy(attempts = line.attempts + 1))
         }
         synchronized(queueLock) { keep.asReversed().forEach { queue.addFirst(it) } }
         wakeup.trySend(Unit)
@@ -491,7 +505,7 @@ class TranslationWorker(
     }
 
     private fun recordRealLimit(error: QuotaExceededException, code: String) {
-        if (error.fromCooldown) return
+        if (error.fromCooldown || error.localBudget) return
         val hint = error.retryAfterMs?.takeIf { !RetryAfter.isIndefinite(it) }?.let { "/wait=${it / 1_000L}s" }.orEmpty()
         status = status.copy(lastProviderLimit = code + hint, lastProviderLimitAtMillis = now())
     }
@@ -681,9 +695,6 @@ class TranslationWorker(
         const val DEFAULT_SOFT_REQUESTS_PER_MINUTE = 10
         const val DEFAULT_COALESCE_WINDOW_MS = 5_000L
 
-        // Assumption (same source as above): the free tier allows 15 requests per minute. Staying at 12
-        // leaves room for the single-line redo of a doubtful batch entry, which also counts.
-        const val DEFAULT_HARD_REQUESTS_PER_MINUTE = 12
         const val DEFAULT_QUEUE_CAPACITY = 16
         const val DEFAULT_DEDUP_WINDOW_MS = 2_000L
         const val DEFAULT_WATCHDOG_INTERVAL_MS = 5_000L

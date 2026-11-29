@@ -471,7 +471,7 @@ class TranslationCoordinator @Inject constructor(
             null
         } catch (error: Exception) {
             // Quota: the lines wait for the provider's time and are sent again. Anything else: visible failure.
-            pending.forEach { failVisibly(it) }
+            if (!(error is QuotaExceededException && error.localBudget)) pending.forEach { failVisibly(it) }
             if (error is OnlineNotConfiguredException) {
                 TranslationSessionBus.onNotice(SessionNotice.ONLINE_NOT_CONFIGURED)
             }

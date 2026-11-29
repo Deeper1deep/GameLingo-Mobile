@@ -207,4 +207,55 @@ class BatchWorkerTest {
         assertEquals(RequestState.QUEUED, w.currentStatus().state)
         w.stop()
     }
+
+    @Test fun `a redo refused by the request budget keeps the line, uses no attempt and shows no rate limit`() = runTest {
+        val singles = ConcurrentLinkedQueue<String>()
+        val batches = ConcurrentLinkedQueue<List<String>>()
+        val lost = ConcurrentLinkedQueue<Pair<String, String>>()
+        var refuse = 8
+        val w = worker(singles, batches, lost = lost) { lines ->
+            if (refuse-- > 0) {
+                BatchResult(null, retry = lines, error = QuotaExceededException("budget", retryAfterMs = 1_000L, fromCooldown = true, localBudget = true))
+            } else {
+                BatchResult(ok)
+            }
+        }
+        w.start()
+        listOf("a", "b").forEachIndexed { i, t -> w.enqueue(t, i.toLong(), subtitleId = i + 1L, generation = 1) }
+        runCurrent()
+        advanceTimeBy(5_000L)
+        runCurrent()
+        // More refusals than the per-line attempt limit (6): the lines are still there, none lost.
+        assertTrue(lost.isEmpty())
+        assertEquals(0, w.currentStatus().lostLines)
+        assertTrue(w.currentStatus().state != RequestState.RATE_LIMITED)
+        assertEquals(1, w.currentStatus().batchesSent)
+        assertEquals(listOf("a", "b"), batches.last())
+        w.stop()
+    }
+
+    @Test fun `a single line refused by the request budget waits and is sent again`() = runTest {
+        val singles = ConcurrentLinkedQueue<String>()
+        val batches = ConcurrentLinkedQueue<List<String>>()
+        var refuse = 7
+        val w = TranslationWorker(
+            processor = { r ->
+                singles.add(r.text)
+                if (refuse-- > 0) throw QuotaExceededException("budget", retryAfterMs = 1_000L, fromCooldown = true, localBudget = true)
+                ok
+            },
+            batchProcessor = { batches.add(it.map { r -> r.text }); BatchResult(ok) },
+            dedupWindowMs = 0L,
+            dispatcher = StandardTestDispatcher(testScheduler),
+            now = { testScheduler.currentTime },
+            logger = { },
+            enableWatchdog = false,
+        )
+        w.start()
+        w.enqueue("only", 0, subtitleId = 1, generation = 1)
+        runCurrent()
+        assertTrue(w.currentStatus().state != RequestState.RATE_LIMITED)
+        assertEquals(0, w.currentStatus().lostLines)
+        w.stop()
+    }
 }

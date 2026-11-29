@@ -123,4 +123,45 @@ class OnlineRequestGateTest {
         assertEquals(info, refused.provider)
         assertEquals("QUOTA_COOLDOWN/RESOURCE_EXHAUSTED/PerMinutePerProject", TranslationErrorCode.of(refused))
     }
+
+    private fun budgetGate(clock: () -> Long, budget: Int, max: Int = 1) =
+        OnlineRequestGate(maxConcurrent = max, now = clock, jitter = { 0L }, maxRequestsPerMinute = budget)
+
+    @Test fun `every kind of caller shares one budget and the one past it is refused locally without a network call`() = runTest {
+        var t = 0L
+        val g = budgetGate({ t }, budget = 3)
+        var network = 0
+        // batch, single line, redo of a doubtful entry: same gate, same count
+        repeat(3) { g.run { network++ } }
+        val refused = runCatching { g.run { network++ } }.exceptionOrNull() as QuotaExceededException
+        assertTrue(refused.localBudget && refused.fromCooldown)
+        assertEquals(3, network)
+        assertEquals("refusals are not counted as attempts", 3, g.startsInLast(60_000L))
+        assertEquals("a budget refusal is not a provider cooldown", 0L, g.remainingMs())
+        assertTrue((refused.retryAfterMs ?: 0L) in 1L..60_000L)
+        t += 60_001L
+        g.run { network++ }
+        assertEquals(4, network)
+    }
+
+    @Test fun `concurrent callers can never take more slots than the budget`() = runTest {
+        val g = budgetGate({ 1_000L }, budget = 3, max = 10)
+        var network = 0
+        val results = (1..10).map {
+            async { runCatching { g.run { network++; delay(50) } }.exceptionOrNull() }
+        }.awaitAll()
+        assertEquals(3, network)
+        assertEquals(7, results.count { it is QuotaExceededException && it.localBudget })
+        assertEquals(3, g.startsInLast(60_000L))
+    }
+
+    @Test fun `the provider wait stays authoritative and a refused retry does not use budget`() = runTest {
+        var t = 0L
+        val g = budgetGate({ t }, budget = 5)
+        runCatching { g.run<Unit> { throw QuotaExceededException("429", retryAfterMs = 30_000L) } }
+        assertEquals(30_000L, g.remainingMs())
+        val during = runCatching { g.run { } }.exceptionOrNull() as QuotaExceededException
+        assertTrue(during.fromCooldown && !during.localBudget)
+        assertEquals(1, g.startsInLast(60_000L))
+    }
 }
