@@ -167,6 +167,8 @@ data class TranslatedLine(
     val sourceColors: List<com.gamelingo.mobile.core.color.SourceWordColor> = emptyList(),
     /** Where the original subtitle was on screen (fractions), when the capture knew it. */
     val sourceBox: com.gamelingo.mobile.core.overlay.NormalizedBox? = null,
+    /** True for a translation shown AFTER its source left the screen; it is hidden again after [TranslationSessionBus.LATE_DISPLAY_MS]. */
+    val late: Boolean = false,
 )
 
 /**
@@ -188,6 +190,9 @@ object TranslationSessionBus {
      * subtitles under fast dialogue.
      */
     private val presence = com.gamelingo.mobile.core.text.TextPresenceTracker()
+
+    /** How long a late translation stays on screen when nothing newer appeared. */
+    const val LATE_DISPLAY_MS = 2_500L
 
     private val _ocrLines = MutableSharedFlow<OcrLine>(
         extraBufferCapacity = OCR_LINES_BUFFER,
@@ -262,6 +267,7 @@ object TranslationSessionBus {
         _translationFailure.value = null
         _notice.value = null
         _lateResults.value = 0
+        _lateShown.value = 0
         _unstableRejected.value = 0
         _workerStatus.value = WorkerStatus()
     }
@@ -327,6 +333,8 @@ object TranslationSessionBus {
             // Register the appearance BEFORE the line can reach the worker:
             // a result can then never arrive for a source nobody tracks.
             val subtitleId = presence.onLinePublished(text, capturedAtMillis)
+            // A late translation of an older line must not sit over this newer one while it waits.
+            if (_translatedLine.value?.late == true) _translatedLine.value = null
             val line = OcrLine(
                 text = text,
                 capturedAtMillis = capturedAtMillis,
@@ -396,7 +404,8 @@ object TranslationSessionBus {
         } else {
             presence.acceptTranslation(original)
         }
-        if (!accepted) {
+        val lateOk = !accepted && !isAudioId(subtitleId) && subtitleId != NO_ID && presence.acceptLate(subtitleId)
+        if (!accepted && !lateOk) {
             // Translated, but its source already left the screen or was replaced: not shown live (the
             // history still gets it). Counted so a "short sentence never showed" report can be told apart.
             _lateResults.update { it + 1 }
@@ -412,9 +421,11 @@ object TranslationSessionBus {
             generation = generation,
             sourceColors = liveColors?.takeIf { it.first == subtitleId }?.second.orEmpty(),
             sourceBox = liveBox?.takeIf { it.first == subtitleId }?.second,
+            late = lateOk,
         )
         _translationFailure.value = null
         _translatedCount.update { it + 1 }
+        if (lateOk) _lateShown.update { it + 1 }
         true
     }
 
@@ -490,6 +501,17 @@ object TranslationSessionBus {
 
     /** This session: translations that arrived after their line left the screen or was replaced (not shown live). */
     val lateResults: StateFlow<Int> = _lateResults.asStateFlow()
+
+    private val _lateShown = MutableStateFlow(0)
+
+    /** This session: late translations shown briefly because nothing newer was on screen. */
+    val lateShown: StateFlow<Int> = _lateShown.asStateFlow()
+
+    /** Hides a late translation once its display time is over (never anything newer). */
+    fun clearLateLine(subtitleId: Long) = synchronized(lifecycleLock) {
+        val current = _translatedLine.value
+        if (current != null && current.late && current.subtitleId == subtitleId) _translatedLine.value = null
+    }
 
     private val _unstableRejected = MutableStateFlow(0)
 

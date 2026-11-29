@@ -304,7 +304,7 @@ class OverlayService : Service() {
             }
         }
         serviceScope.launch {
-            TranslationSessionBus.translatedLine.collect { line ->
+            TranslationSessionBus.translatedLine.collectLatest { line ->
                 if (line == null) {
                     // The source text left the screen (or the session ended):
                     // clear the content. The initial null before any line is
@@ -326,7 +326,7 @@ class OverlayService : Service() {
                     if (!Settings.canDrawOverlays(this@OverlayService)) {
                         TranslationSessionBus.onSessionError(SessionError.OVERLAY_PERMISSION_LOST)
                         stopSelf()
-                        return@collect
+                        return@collectLatest
                     }
                     sourceBox = line.sourceBox
                     reposition()
@@ -340,6 +340,10 @@ class OverlayService : Service() {
                             .associate { it.en.trim().lowercase() to it.ar },
                     )
                     PipelineTiming.endToEnd("overlay_displayed", line.capturedAtMillis)
+                }
+                if (line != null && line.late) {
+                    kotlinx.coroutines.delay(TranslationSessionBus.LATE_DISPLAY_MS)
+                    TranslationSessionBus.clearLateLine(line.subtitleId)
                 }
             }
         }

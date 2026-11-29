@@ -32,7 +32,7 @@ class TextStabilityTracker(
      * need [requiredReadings] sightings: they are exactly where OCR flicker
      * lives.
      */
-    fun offer(raw: String): Boolean {
+    fun offer(raw: String, confidence: Float? = null): Boolean {
         val key = TextNormalizer.comparisonKey(raw)
         if (key.isEmpty()) {
             reset()
@@ -49,8 +49,23 @@ class TextStabilityTracker(
             lastKey = key
             consecutive = 1
         }
-        val needed = if (key.length >= confidentLength) 1 else requiredReadings
+        val needed = if (key.length >= confidentLength || credibleSingleRead(key, confidence)) 1 else requiredReadings
         return consecutive >= needed
+    }
+
+    /**
+     * A short line seen once is still accepted when the recogniser itself is confident AND the text
+     * looks like real words (so a sentence that is on screen for under two captures is not lost).
+     * Garbage or low-confidence reads keep needing two readings. Unknown confidence = old rule.
+     */
+    private fun credibleSingleRead(key: String, confidence: Float?): Boolean {
+        if (confidence == null || confidence < SINGLE_READ_MIN_CONFIDENCE) return false
+        if (key.length < SINGLE_READ_MIN_CHARS) return false
+        val letters = key.count { it.isLetter() }
+        if (letters * 100 < key.length * 80) return false
+        if (key.any { it.isDigit() } && key.any { it.isLetter() }) return false
+        if (!key.any { it in "aeiouyAEIOUY" } && key.all { it.code < 128 }) return false
+        return !Regex("(.)\\1{2,}").containsMatchIn(key)
     }
 
     /** Clears the current run; called when the session restarts. */
@@ -63,5 +78,9 @@ class TextStabilityTracker(
         const val DEFAULT_REQUIRED_READINGS = 2
         const val DEFAULT_SIMILARITY_THRESHOLD = 0.8f
         const val DEFAULT_CONFIDENT_LENGTH = 20
+
+        /** Provisional thresholds: not tuned on the phone. */
+        const val SINGLE_READ_MIN_CONFIDENCE = 0.85f
+        const val SINGLE_READ_MIN_CHARS = 4
     }
 }
