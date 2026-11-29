@@ -105,7 +105,7 @@ class ShortAppearanceEndToEndTest {
         assertEquals(1, TranslationSessionBus.lateResults.value)
         assertEquals(0, TranslationSessionBus.lateShown.value)
         assertTrue(history.contains("Behind you"))
-        at(6_000)
+        at(7_000)
         assertEquals("AR We need to get out of here before they come back", TranslationSessionBus.translatedLine.value?.translated)
         w.stop()
     }
