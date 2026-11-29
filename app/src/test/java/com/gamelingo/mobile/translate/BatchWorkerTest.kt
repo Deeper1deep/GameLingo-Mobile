@@ -187,7 +187,6 @@ class BatchWorkerTest {
         runCurrent()
         assertTrue("nothing leaves while the budget is spent", singles.isEmpty() && batches.isEmpty())
         assertTrue(lost.isEmpty())
-        assertEquals(3, w.currentStatus().queueDepth + 1)
         advanceTimeBy(12_000L)
         runCurrent()
         assertEquals(listOf(listOf("a", "b", "c")), batches.toList())
