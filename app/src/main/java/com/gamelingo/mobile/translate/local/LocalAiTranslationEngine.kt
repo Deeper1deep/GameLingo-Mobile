@@ -160,7 +160,12 @@ class LocalAiTranslationEngine @Inject constructor(
                 // context, so it reads the captured context's Job state.
                 val requestContext = currentCoroutineContext()
                 val msa = chunks.joinToString(" ") { chunk ->
-                    translateChunk(chunk, localTokenizer, localRunner) { !requestContext.isActive }
+                    translateChunk(
+                        chunk,
+                        localTokenizer,
+                        localRunner,
+                        isCancelled = { !requestContext.isActive },
+                    )
                 }
                 currentCoroutineContext().ensureActive()
                 if (msa.isBlank()) {
