@@ -123,8 +123,15 @@ object DialogueTextFilter {
             if (dialogue.count { it.isLetter() } >= 3) {
                 val before = text.substring(0, colon).trim()
                 val words = before.split(' ')
-                // Label is the last 1-3 words before the colon.
-                for (labelWords in 1..3) {
+                // Label is the last 1-3 words before the colon. Role labels
+                // match longest-first ("Prison Recording", not "Recording");
+                // person labels shortest-first so credits names are not
+                // absorbed into the speaker name.
+                val labelSizes = (3 downTo 1).filter { size ->
+                    words.size > size &&
+                        roleLabelArabic(words.takeLast(size).joinToString(" ")) != null
+                } + (1..3)
+                for (labelWords in labelSizes.distinct()) {
                     if (words.size <= labelWords) continue
                     val label = words.takeLast(labelWords).joinToString(" ")
                     val prefix = words.dropLast(labelWords)
