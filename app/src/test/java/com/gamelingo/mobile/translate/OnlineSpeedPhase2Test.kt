@@ -43,10 +43,12 @@ class OnlineSpeedPhase2Test {
 
     @Test fun `a superseded line is deferred behind the live line but not lost`() = runTest {
         val singles = ConcurrentLinkedQueue<String>()
+        val batches = ConcurrentLinkedQueue<List<String>>()
         val gate = CompletableDeferred<Unit>()
         var first = true
         val w = worker(
             singles,
+            batches,
             // Only subtitle 3 is still on screen; 2 already left it.
             relevant = { it.subtitleId != 2L },
             single = {
@@ -64,19 +66,23 @@ class OnlineSpeedPhase2Test {
         w.enqueue("live now", 2, subtitleId = 3, generation = 1)
         gate.complete(Unit)
         runCurrent()
-        // The live line jumps the superseded one; the superseded line is
-        // still translated afterwards (history), never dropped.
-        assertEquals(listOf("live one", "live now", "already gone"), singles.toList())
+        // The live line jumps the superseded one (they then share one batch
+        // request, live first); the superseded line is still translated
+        // (history), never dropped.
+        assertEquals(listOf("live one"), singles.toList())
+        assertEquals(listOf(listOf("live now", "already gone")), batches.toList())
         assertEquals(0, w.currentStatus().lostLines)
         w.stop()
     }
 
     @Test fun `when every waiting line is superseded fifo order is kept`() = runTest {
         val singles = ConcurrentLinkedQueue<String>()
+        val batches = ConcurrentLinkedQueue<List<String>>()
         val gate = CompletableDeferred<Unit>()
         var first = true
         val w = worker(
             singles,
+            batches,
             relevant = { it.subtitleId == 1L },
             single = {
                 if (first) {
@@ -93,7 +99,8 @@ class OnlineSpeedPhase2Test {
         w.enqueue("gone b", 2, subtitleId = 3, generation = 1)
         gate.complete(Unit)
         runCurrent()
-        assertEquals(listOf("first", "gone a", "gone b"), singles.toList())
+        assertEquals(listOf("first"), singles.toList())
+        assertEquals(listOf(listOf("gone a", "gone b")), batches.toList())
         w.stop()
     }
 
