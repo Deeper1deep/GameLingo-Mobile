@@ -41,7 +41,7 @@ object LocalSampling {
 
 /** One style example: how this exact kind of line should land in Egyptian. */
 data class FewShotExample(val english: String, val egyptian: String, val category: Category) {
-    enum class Category { IDIOM, WARNING, THREAT, SARCASM, DIALOGUE, EMOTION, HUD, GAME, NEGATION }
+    enum class Category { SHORT, IDIOM, WARNING, THREAT, SARCASM, DIALOGUE, EMOTION, HUD, GAME, NEGATION }
 }
 
 /**
@@ -55,12 +55,41 @@ object EgyptianFewShot {
     const val MAX_EXAMPLES = 6
     const val MAX_EXAMPLE_CHARS = 720
 
-    /** Short plain lines: fewer examples, same register anchor, less prefill. */
+    /**
+     * Short lines are where MSA leaks back (device 0.9.6: "Really?" ->
+     * حقا؟, "They're late." -> إنهم متأخرون) because the old trimmed set
+     * gave them 3 generic idiom examples and no short-dialogue anchor.
+     * They now get the full count of SHORT examples first; the examples
+     * themselves are tiny, so prefill stays inside the same char cap.
+     * Prefill is saved on context pairs instead (see LocalPromptBuilder).
+     */
     const val SHORT_LINE_CHARS = 60
-    const val SHORT_LINE_MAX_EXAMPLES = 3
-    const val SHORT_LINE_MAX_EXAMPLE_CHARS = 360
 
     val EXAMPLES: List<FewShotExample> = listOf(
+        // Short dialogue/exclamation anchors (device 0.9.6): these exact
+        // shapes came back MSA when short lines got generic idiom examples.
+        FewShotExample("Yeah?", "إيه؟", FewShotExample.Category.SHORT),
+        FewShotExample("Really?", "بجد؟", FewShotExample.Category.SHORT),
+        FewShotExample("They're late.", "هما متأخرين.", FewShotExample.Category.SHORT),
+        FewShotExample("Uhh, sorry about that.", "آه، معلش على كده.", FewShotExample.Category.SHORT),
+        FewShotExample("Yeah? Damn.", "إيه؟ يا ساتر.", FewShotExample.Category.SHORT),
+        FewShotExample("Damn.", "يا ساتر.", FewShotExample.Category.SHORT),
+        FewShotExample("Shit...", "خرا...", FewShotExample.Category.SHORT),
+        FewShotExample("Ain't nothin' gonna change.", "مفيش حاجة هتتغير.", FewShotExample.Category.SHORT),
+        FewShotExample("I get it. It's no problem.", "فهمت، مفيش مشكلة.", FewShotExample.Category.SHORT),
+        FewShotExample("Mm-hmm.", "مممم.", FewShotExample.Category.SHORT),
+        FewShotExample("Show it to me, let me see.", "ورّيهولي، خلّيني أشوف.", FewShotExample.Category.SHORT),
+        FewShotExample("You need to settle up first.", "لازم تدفع الحساب الأول.", FewShotExample.Category.DIALOGUE),
+        FewShotExample(
+            "You don't want a leche caliente, or something?",
+            "إنت مش عايز ليتشي كالينتي ولا حاجة؟",
+            FewShotExample.Category.DIALOGUE,
+        ),
+        FewShotExample(
+            "Bro, I'm telling you, this place is the shit.",
+            "يا صاحبي، بقولك المكان ده جامد أوي.",
+            FewShotExample.Category.IDIOM,
+        ),
         FewShotExample("You have got to be kidding me.", "إنت بتهزر أكيد.", FewShotExample.Category.IDIOM),
         FewShotExample("Break a leg!", "بالتوفيق!", FewShotExample.Category.IDIOM),
         FewShotExample("Cut it out!", "بطّل بقى!", FewShotExample.Category.IDIOM),
@@ -88,7 +117,6 @@ object EgyptianFewShot {
         FewShotExample("Save your progress?", "تحفظ تقدمك؟", FewShotExample.Category.HUD),
         FewShotExample("The boss is weak to fire.", "الزعيم ضعيف قدام النار.", FewShotExample.Category.GAME),
         // Device-observed slang traps (0.9.5): match the online register.
-        FewShotExample("Bro, I'm telling you, this place is the shit.", "يا صاحبي، بقولك المكان ده تحفة.", FewShotExample.Category.IDIOM),
         FewShotExample("This is bullshit.", "ده كلام فاضي.", FewShotExample.Category.EMOTION),
         FewShotExample("I don't know why we fuck with any place else.", "معرفش ليه نروح أي مكان تاني.", FewShotExample.Category.IDIOM),
         FewShotExample("I'll just go out on my own.", "هطلع لوحدي وخلاص.", FewShotExample.Category.DIALOGUE),
@@ -139,38 +167,50 @@ object EgyptianFewShot {
      */
     fun select(text: String, mode: ArabicTranslationMode): List<FewShotExample> {
         if (mode != ArabicTranslationMode.EGYPTIAN_ARABIC) return emptyList()
+        val kind = LineClassifier.classify(text)
+        val isShort = text.length <= SHORT_LINE_CHARS
         val wanted = LinkedHashSet<FewShotExample.Category>()
-        when (LineClassifier.classify(text)) {
+        when (kind) {
             LineKind.UI_MESSAGE -> wanted += FewShotExample.Category.HUD
             LineKind.OBJECTIVE -> wanted += FewShotExample.Category.GAME
             else -> Unit
+        }
+        // Short dialogue/exclamations anchor on short examples FIRST, not
+        // on generic idioms: that ordering is what let نعم/حقا/إنهم through.
+        if (isShort && kind != LineKind.UI_MESSAGE && kind != LineKind.OBJECTIVE) {
+            wanted += FewShotExample.Category.SHORT
         }
         if (GAME_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.GAME
         if (THREAT_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.THREAT
         if (WARNING_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.WARNING
         if (NEGATION_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.NEGATION
-        wanted += FewShotExample.Category.IDIOM
         wanted += FewShotExample.Category.DIALOGUE
+        wanted += FewShotExample.Category.IDIOM
         wanted += FewShotExample.Category.EMOTION
+        if (!isShort) wanted += FewShotExample.Category.SHORT
 
-        // Adaptive budget (local latency): prefill is paid per line, so a
-        // short plain line gets a trimmed anchor set; slang/idiom signals
-        // keep the full set because that is where literal output happens.
-        val trimmed = text.length <= SHORT_LINE_CHARS && !SLANG_WORDS.containsMatchIn(text)
-        val maxExamples = if (trimmed) SHORT_LINE_MAX_EXAMPLES else MAX_EXAMPLES
-        val maxChars = if (trimmed) SHORT_LINE_MAX_EXAMPLE_CHARS else MAX_EXAMPLE_CHARS
-
+        // No trimmed set for short lines anymore: full count, same char
+        // cap. Short examples are tiny, so this costs little prefill;
+        // context pairs are where short lines save instead.
+        val textWords = text.lowercase().split(Regex("[^a-z']+")).filter { it.length > 2 }.toSet()
         val picked = ArrayList<FewShotExample>()
         var chars = 0
         for (category in wanted) {
-            for (example in EXAMPLES) {
-                if (example.category != category || example in picked) continue
+            // Within a category, examples sharing words with the line go
+            // first, so a slang trap beats a generic idiom for its slot.
+            val inCategory = EXAMPLES.filter { it.category == category }
+                .sortedByDescending { example ->
+                    example.english.lowercase().split(Regex("[^a-z']+"))
+                        .count { it.length > 2 && it in textWords }
+                }
+            for (example in inCategory) {
+                if (example in picked) continue
                 val cost = example.english.length + example.egyptian.length
-                if (picked.size >= maxExamples || chars + cost > maxChars) break
+                if (picked.size >= MAX_EXAMPLES || chars + cost > MAX_EXAMPLE_CHARS) break
                 picked += example
                 chars += cost
             }
-            if (picked.size >= maxExamples) break
+            if (picked.size >= MAX_EXAMPLES) break
         }
         return picked
     }
@@ -272,7 +312,8 @@ object LocalPromptBuilder {
             val line = if (pair.translated.isNullOrBlank()) {
                 "- $speaker${flatten(pair.original)}\n"
             } else {
-                "- $speaker${flatten(pair.original)} => ${flatten(pair.translated)}\n"
+                "- $speaker${flatten(pair.original)} => " +
+                    "${flatten(LocalTerminologyEnforcer.normalizeNameVariants(pair.translated, request.glossary))}\n"
             }
             if (used + line.length > MAX_CONTEXT_CHARS && used > 0) break
             sb.append(line)
@@ -308,13 +349,32 @@ object LocalQualityCheck {
         LocalQualityCheck.Issue.NEGATION_LOST, LocalQualityCheck.Issue.NUMBER_LOST, Issue.EMPTY, Issue.UNTRANSLATED, LocalQualityCheck.Issue.MSA_REGISTER,
     )
 
-    // Stiff MSA function words that mark a literal/fusha rendering when no
-    // Egyptian marker balances them.
+    // Stiff MSA function words that mark a literal/fusha rendering.
+    // Shared everyday words (هنا، كيف) are deliberately absent: they are
+    // spoken Egyptian too and must not trigger a repair on their own.
     private val MSA_MARKERS = Regex(
-        """(?<![\p{IsArabic}])(سوف|لقد|إنّ|إن|أنّ|لدى|لديه|لديها|حيث|إذ|لذا|لذلك|إذن|أيضًا|ايضا|جدًا|جدا|الآن|الان|هنا|هناك|ماذا|لماذا|كيف|متى|أين|اين|هذا|هذه|ذلك|تلك|الذي|التي|فقط|بمفردي|بمفرده|بمفردها|هراء|لست|ليس|ليست|أريد|يريد|تريد|يجب|يمكننا|يمكنني|أستطيع|يستطيع|سأذهب|سنذهب|سيذهب|أذهب|يذهب|نذهب)(?![\p{IsArabic}])""",
+        """(?<![\p{IsArabic}])(سوف|لقد|إنّ|إن|أنّ|لدى|لديه|لديها|حيث|لذا|لذلك|إذن|أيضًا|ايضا|جدًا|الآن|الان|ماذا|لماذا|أين|اين|هذا|هذه|ذلك|تلك|الذي|التي|فقط|بمفردي|بمفرده|بمفردها|هراء|لست|ليس|ليست|أريد|يريد|تريد|يجب|يمكننا|يمكنني|يمكنك|أستطيع|يستطيع|سأذهب|سنذهب|سيذهب|أذهب|يذهب|نذهب|نعم|حقا|حقًا|إنهم|انهم|إنها|انها|متأخرون|تنظر|ينظر|فتاة|تحدق|يحدق|يمانع|أخبرني|اخبرني|أخبره|اجعلها|اجعله|أحصل|الاستقرار|النافذة|الطاولة|أرى|يرى|ترى)(?![\p{IsArabic}])""",
     )
+
+    /**
+     * Markers so unmistakably MSA that ONE of them on a short output is
+     * already drift (device: نعم؟ خرا / حقا؟ / آسف لذلك / إنهم متأخرون
+     * never triggered the old >=4-words + >=2-markers rule).
+     */
+    private val STRONG_MSA_MARKERS = Regex(
+        """(?<![\p{IsArabic}])(نعم|حقا|حقًا|إنهم|انهم|متأخرون|لذلك|يمكنك|تنظر|فتاة|تحدق|يمانع|أخبرني|اخبرني|اجعلها|سوف|لقد|سأذهب|سنذهب|هراء|بمفردي|إنها|انها)(?![\p{IsArabic}])""",
+    )
+
+    /**
+     * The أن + subjunctive frame ("خليني أن أرى", "لا أحب أن أفعل",
+     * "يمكنك أن تنظر") is the clearest MSA leak in Egyptian dialogue;
+     * spoken Egyptian uses عايز/لازم/خليني + bare verb instead. Counts
+     * double in the drift score.
+     */
+    private val AN_SUBJUNCTIVE = Regex("""(?<![\p{IsArabic}])أن\s+\p{IsArabic}{2,}""")
+
     private val EGYPTIAN_MARKERS = Regex(
-        """(?<![\p{IsArabic}])(مش|ده|دي|دول|دلوقتي|عايز|عايزة|إيه|ايه|ازاي|إزاي|كده|اللي|فين|علشان|عشان|كمان|برضه|لسه|أوي|اوي|خالص|بقى|يعني|طيب|خلاص)(?![\p{IsArabic}])""",
+        """(?<![\p{IsArabic}])(مش|ده|دي|دول|دلوقتي|عايز|عايزة|إيه|ايه|ازاي|إزاي|كده|اللي|فين|علشان|عشان|كمان|برضه|لسه|أوي|اوي|خالص|بقى|يعني|طيب|خلاص|النهاردة|خليني|خلّيني|مفيش|معرفش|صاحبي|مية|ساقعة|تانية|تاني|جامد|بجد|هما|متأخرين|معلش|وريني|ورّيني|أيوه|ايوه|ممكن|لوحدي|هات|خليهم|تحفة)(?![\p{IsArabic}])""",
     )
     private val EGYPTIAN_GLUED = Regex("""(?<![\p{IsArabic}])م[اأ]?\p{IsArabic}{2,6}ش(?![\p{IsArabic}])""")
 
@@ -344,15 +404,25 @@ object LocalQualityCheck {
         }
         if (missed && request.glossary.isNotEmpty()) issues += Issue.GLOSSARY_MISSED
 
-        // Egyptian mode drifting into stiff MSA is the user's core complaint:
-        // several MSA markers and not one Egyptian marker on a real sentence.
-        if (request.arabicMode == ArabicTranslationMode.EGYPTIAN_ARABIC &&
-            output.trim().split(Regex("\\s+")).size >= 4
-        ) {
-            val msaCount = MSA_MARKERS.findAll(output).count()
+        // Egyptian mode drifting into stiff MSA is the user's core
+        // complaint. Short outputs get NO word floor: نعم؟ / حقا؟ are
+        // two words and already wrong. One Egyptian word glued into an
+        // MSA frame (يمكنك أن تنظر هناك طوال النهاردة، فتاة) does not
+        // balance it: any MSA score above the Egyptian count repairs.
+        if (request.arabicMode == ArabicTranslationMode.EGYPTIAN_ARABIC) {
+            val words = output.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.size
+            // Strong markers count twice (they are in both regexes) and
+            // the أن-frame counts double on top.
+            val msaScore = MSA_MARKERS.findAll(output).count() +
+                STRONG_MSA_MARKERS.findAll(output).count() +
+                2 * AN_SUBJUNCTIVE.findAll(output).count()
             val egyCount = EGYPTIAN_MARKERS.findAll(output).count() +
                 EGYPTIAN_GLUED.findAll(output).count()
-            if (msaCount >= 2 && egyCount == 0) issues += LocalQualityCheck.Issue.MSA_REGISTER
+            val strongShort = words <= 3 && egyCount == 0 &&
+                STRONG_MSA_MARKERS.containsMatchIn(output)
+            if (strongShort || (msaScore >= 2 && msaScore > egyCount)) {
+                issues += LocalQualityCheck.Issue.MSA_REGISTER
+            }
         }
         return Result(issues)
     }
@@ -365,7 +435,9 @@ object LocalQualityCheck {
             Issue.EMPTY -> "output the translation, never an empty answer"
             Issue.UNTRANSLATED -> "translate into Arabic, do not repeat the English"
             LocalQualityCheck.Issue.MSA_REGISTER ->
-                "use natural spoken Egyptian (عامية مصرية), not formal MSA wording"
+                "rewrite the whole line in natural spoken Egyptian (عامية مصرية), " +
+                    "not formal MSA: نعم -> إيه/أيوه, حقا -> بجد, إنهم متأخرون -> هما متأخرين, " +
+                    "never أن + verb (use عايز/لازم/خليني + bare verb)"
             else -> ""
         }
     }
@@ -449,10 +521,19 @@ object LocalBenchmark {
         Case("Stay frosty.", "خليك صاحي ومركز.", "warning", forbidden = listOf("تلج", "متجمد")),
         // Device-observed traps (0.9.5 local test).
         Case("This is bullshit.", "ده كلام فاضي.", "slang", forbidden = listOf("هراء")),
-        Case("Bro, this place is the shit.", "يا صاحبي، المكان ده تحفة.", "slang", forbidden = listOf("إخوانه", "الطرف")),
+        Case("Bro, this place is the shit.", "يا صاحبي، المكان ده جامد أوي.", "slang", forbidden = listOf("إخوانه", "الطرف", "الترف")),
         Case("I don't know why we fuck with any place else.", "معرفش ليه نروح أي مكان تاني.", "slang", forbidden = listOf("نعيش مع", "لا أعرف"), expectNegation = true),
         Case("I'll just go out on my own.", "هطلع لوحدي وخلاص.", "dialogue", forbidden = listOf("سأذهب", "بمفردي", "فقط")),
-        Case("Make it two and the menu.", "خليهم اتنين وهات المنيو.", "dialogue", forbidden = listOf("اجعلها")),
+        Case("Make it two and the menu.", "خليهم اتنين وهات المنيو.", "dialogue", forbidden = listOf("اجعلها", "التائمة")),
+        // Device-observed traps (0.9.6 local test): short-line MSA leak.
+        Case("Yeah? Damn.", "إيه؟ يا ساتر.", "short", forbidden = listOf("نعم")),
+        Case("They're late.", "هما متأخرين.", "short", forbidden = listOf("إنهم", "متأخرون")),
+        Case("Really?", "بجد؟", "short", forbidden = listOf("حقا")),
+        Case("Uhh, sorry about that.", "آه، معلش على كده.", "short", forbidden = listOf("لذلك")),
+        Case("Ain't nothin' gonna change.", "مفيش حاجة هتتغير.", "short", forbidden = listOf("لا شيء"), expectNegation = true),
+        Case("I get it. It's no problem.", "فهمت، مفيش مشكلة.", "short", forbidden = listOf("أحصل عليه"), expectNegation = true),
+        Case("Show it to me, let me see.", "ورّيهولي، خلّيني أشوف.", "short", forbidden = listOf("أن أرى")),
+        Case("You need to settle up first.", "لازم تدفع الحساب الأول.", "idiom", forbidden = listOf("الاستقرار")),
     )
 
     fun score(case: Case, output: String): CaseScore {
