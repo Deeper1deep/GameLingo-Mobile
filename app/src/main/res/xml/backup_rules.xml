@@ -1,8 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 6-11 auto backup. The API-key store is bound to this device's
-     Keystore: never back it up. Non-sensitive settings are kept. -->
+<!-- Android 6-11 auto backup.
+     gamelingo_settings may still contain a legacy plaintext API key until the
+     one-time migration has run, and gamelingo.db is the private translation
+     history. Neither may leave the device in a cloud backup. The encrypted
+     secret store is Keystore-bound and likewise excluded. -->
 <full-backup-content>
+    <exclude domain="file" path="datastore/gamelingo_settings.preferences_pb" />
     <exclude domain="file" path="datastore/gamelingo_secrets.preferences_pb" />
+    <exclude domain="database" path="gamelingo.db" />
+    <exclude domain="database" path="gamelingo.db-wal" />
+    <exclude domain="database" path="gamelingo.db-shm" />
+    <exclude domain="database" path="gamelingo.db-journal" />
     <!-- Downloaded AI models are large and re-downloadable. -->
     <exclude domain="file" path="local_ai" />
 </full-backup-content>

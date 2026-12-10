@@ -33,8 +33,11 @@ import kotlinx.coroutines.launch
  * for that line only (the history entry keeps the real engine id); a
  * missing model is a skip, not an error. Circuit breaker: a DETERMINISTIC
  * failure (native [Error], init failure, declared insufficient memory)
- * poisons the engine for the rest of the session, while a transient
- * [Exception] is retried on the next line. ML Kit results get the safe
+ * poisons the engine, while a transient [Exception] is retried on the next
+ * line. Poison is NOT forever: it clears when the model on disk changes
+ * (delete/re-download bumps the model generation), after
+ * [POISON_TTL_MS], or on [resetForNewSession] - a fixed model or a new
+ * session must never stay banned by an old failure. ML Kit results get the safe
  * dictionary pass so a fallback keeps as much of the Egyptian style as the
  * terminology layer can guarantee without inventing wording.
  */
@@ -48,6 +51,10 @@ class LocalEngineChain internal constructor(
     private val dictionaryHolder: EgyptianDictionaryHolder? = null,
     private val understanding: () -> com.gamelingo.mobile.core.understanding.EnglishUnderstanding =
         { com.gamelingo.mobile.core.understanding.EnglishUnderstanding.empty() },
+    /** Model generation lookup (LocalModelManager); poison clears when it moves. */
+    private val modelGeneration: (String) -> Long = { 0L },
+    /** Injectable clock for poison expiry; tests drive it manually. */
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) : TranslationEngine, LocalAiRouter {
 
     /** Hilt entry point: the real engines, live settings and the device thermal state. */
@@ -57,6 +64,7 @@ class LocalEngineChain internal constructor(
         marianEngine: LocalAiTranslationEngine,
         @Named("mlkit") mlKitEngine: TranslationEngine,
         settingsRepository: SettingsRepository,
+        modelManager: LocalModelManager,
         dictionaryHolder: EgyptianDictionaryHolder,
         understandingHolder: com.gamelingo.mobile.core.understanding.EnglishUnderstandingHolder,
         @ApplicationContext context: Context,
@@ -68,20 +76,71 @@ class LocalEngineChain internal constructor(
         thermalHot = { context.isThermallyConstrained() },
         dictionaryHolder = dictionaryHolder,
         understanding = { understandingHolder.get() },
+        modelGeneration = { modelId -> modelManager.generation(modelId) },
     )
 
     override val engineId: String = ENGINE_ID
 
-    @Volatile
-    private var gemmaPoisoned = false
+    /** Poison record: when it happened and which model generation caused it. */
+    private class Poison(val atMs: Long, val generation: Long)
 
     @Volatile
-    private var marianPoisoned = false
+    private var gemmaPoison: Poison? = null
+
+    @Volatile
+    private var marianPoison: Poison? = null
+
+    /**
+     * Clears poison that no longer applies: the model changed on disk
+     * (generation moved - delete/re-download/update) or the poison aged past
+     * [POISON_TTL_MS]. Returns true when the engine is still poisoned.
+     */
+    private fun stillPoisoned(poison: Poison?, modelId: String): Boolean {
+        if (poison == null) return false
+        if (modelGeneration(modelId) != poison.generation) return false
+        if (nowMs() - poison.atMs >= POISON_TTL_MS) return false
+        return true
+    }
+
+    private fun gemmaPoisoned(): Boolean {
+        if (!stillPoisoned(gemmaPoison, LocalModelManager.MODEL_TRANSLATEGEMMA)) {
+            gemmaPoison = null
+            return false
+        }
+        return true
+    }
+
+    private fun marianPoisoned(): Boolean {
+        if (!stillPoisoned(marianPoison, LocalModelManager.MODEL_MARIAN)) {
+            marianPoison = null
+            return false
+        }
+        return true
+    }
+
+    private fun poisonGemma() {
+        gemmaPoison = Poison(nowMs(), modelGeneration(LocalModelManager.MODEL_TRANSLATEGEMMA))
+    }
+
+    private fun poisonMarian() {
+        marianPoison = Poison(nowMs(), modelGeneration(LocalModelManager.MODEL_MARIAN))
+    }
+
+    /**
+     * New-session boundary: forget every poisoned engine so a fresh session
+     * retries the best local engine instead of inheriting the last session's
+     * deterministic failure. Callers starting a translation session should
+     * call this once; TTL and model-generation clearing cover the rest.
+     */
+    override fun resetForNewSession() {
+        gemmaPoison = null
+        marianPoison = null
+    }
 
     private fun gemmaUsable(): Boolean =
-        !gemmaPoisoned && gemmaOptIn() && !thermalHot() && translateGemmaEngine.isAvailable()
+        !gemmaPoisoned() && gemmaOptIn() && !thermalHot() && translateGemmaEngine.isAvailable()
 
-    private fun marianUsable(): Boolean = !marianPoisoned && marianEngine.isAvailable()
+    private fun marianUsable(): Boolean = !marianPoisoned() && marianEngine.isAvailable()
 
     /** True when at least one usable local AI model is verified on disk. */
     override fun hasLocalAiModel(): Boolean = gemmaUsable() || marianUsable()
@@ -93,7 +152,37 @@ class LocalEngineChain internal constructor(
         else -> MlKitTranslationEngine.ENGINE_ID
     }
 
-    override suspend fun ensureReady() = Unit
+    /**
+     * Warms the engine the next line would actually use, in chain order: a
+     * deterministic warm-up failure poisons that engine and warms the next
+     * one instead, exactly like [translate] degrades. ML Kit is last; its
+     * failure (e.g. download needs Wi-Fi consent) propagates as the visible,
+     * displayable error. Does NOT reset poison: warm-up may run more than
+     * once per session, and [resetForNewSession] is the session boundary.
+     */
+    override suspend fun ensureReady() {
+        if (gemmaUsable()) {
+            try {
+                translateGemmaEngine.ensureReady()
+                return
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (isDeterministic(failure)) poisonGemma()
+            }
+        }
+        if (marianUsable()) {
+            try {
+                marianEngine.ensureReady()
+                return
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (isDeterministic(failure)) poisonMarian()
+            }
+        }
+        mlKitEngine.ensureReady()
+    }
 
     /** Failures that cannot fix themselves by the next line: poison the engine for the session. */
     private fun isDeterministic(failure: Throwable): Boolean =
@@ -112,7 +201,7 @@ class LocalEngineChain internal constructor(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                if (isDeterministic(failure)) gemmaPoisoned = true
+                if (isDeterministic(failure)) poisonGemma()
             }
         }
         if (marianUsable()) {
@@ -121,7 +210,7 @@ class LocalEngineChain internal constructor(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                if (isDeterministic(failure)) marianPoisoned = true
+                if (isDeterministic(failure)) poisonMarian()
             }
         }
         return correctLiteralIdiom(request, polishMlKit(request, mlKitEngine.translate(request)))
@@ -175,6 +264,9 @@ class LocalEngineChain internal constructor(
 
     companion object {
         const val ENGINE_ID = "local-chain"
+
+        /** Poison expiry: a deterministic failure is retried after this long. */
+        const val POISON_TTL_MS = 15L * 60L * 1000L
     }
 }
 

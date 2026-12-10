@@ -60,7 +60,7 @@ class TranslationCoordinatorRateLimitTest {
             }
             kotlinx.coroutines.delay(latencyFor(prompt))
             holdUntil?.let { (matches, latch) -> if (matches(prompt)) latch.await() }
-            if (Regex("Translate these (\\d+) lines").containsMatchIn(prompt)) {
+            if (Regex("Translate these (\\d+) consecutive lines").containsMatchIn(prompt)) {
                 // Batch request: answer one string per numbered line, echoing the line so the test can check alignment.
                 val numbered = prompt.lines().mapNotNull { Regex("^(\\d+)\\. (.*)$").find(it)?.groupValues?.get(2) }
                 val array = numbered.mapIndexed { i, line ->

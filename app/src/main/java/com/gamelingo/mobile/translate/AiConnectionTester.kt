@@ -17,6 +17,8 @@ sealed interface AiTestResult {
     data object NoKey : AiTestResult
     data object NoConsent : AiTestResult
     data object BadKey : AiTestResult
+    /** The provider rejected the request itself (HTTP 400): not the key, not the network. */
+    data object BadRequest : AiTestResult
     data object Quota : AiTestResult
     data object Unavailable : AiTestResult
     data object Timeout : AiTestResult
@@ -49,18 +51,23 @@ class AiConnectionTester @Inject constructor(
             AiTestResult.Timeout
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: OnlineNotConfiguredException) {
-            AiTestResult.NoKey
-        } catch (_: ApiAuthException) {
-            AiTestResult.BadKey
-        } catch (_: QuotaExceededException) {
-            AiTestResult.Quota
-        } catch (_: ProviderUnavailableException) {
-            AiTestResult.Unavailable
-        } catch (_: IOException) {
-            AiTestResult.Network
-        } catch (_: Exception) {
-            AiTestResult.Unknown
+        } catch (error: Exception) {
+            classify(error)
+        }
+    }
+
+    companion object {
+        /** Pure error classification, unit-testable without Android or a network. */
+        internal fun classify(error: Exception): AiTestResult = when (error) {
+            is OnlineNotConfiguredException -> AiTestResult.NoKey
+            is ApiAuthException -> AiTestResult.BadKey
+            // A 400 is a rejected request, not a bad key and not the network:
+            // surface it as its own outcome so the UI can say exactly that.
+            is ProviderBadRequestException -> AiTestResult.BadRequest
+            is QuotaExceededException -> AiTestResult.Quota
+            is ProviderUnavailableException -> AiTestResult.Unavailable
+            is IOException -> AiTestResult.Network
+            else -> AiTestResult.Unknown
         }
     }
 }

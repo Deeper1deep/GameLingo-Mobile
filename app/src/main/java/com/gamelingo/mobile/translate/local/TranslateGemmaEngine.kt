@@ -70,6 +70,10 @@ class TranslateGemmaEngine @Inject constructor(
         if (engine != null) return
         loadMutex.withLock {
             if (engine != null) return
+            // Generation snapshot: a delete/re-download landing mid-load bumps
+            // it, and this load must then be discarded instead of warming a
+            // native engine over a model file that is being replaced.
+            val generation = modelManager.generation(LocalModelManager.MODEL_TRANSLATEGEMMA)
             val modelFile = modelManager.modelFile(LocalModelManager.MODEL_TRANSLATEGEMMA, MODEL_FILE)
                 ?: throw ModelNotInstalledException()
             // Pre-flight memory gate: loading a ~2GB model when the device cannot
@@ -94,6 +98,9 @@ class TranslateGemmaEngine @Inject constructor(
                     created = Engine(config)
                     created.initialize()
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (modelManager.generation(LocalModelManager.MODEL_TRANSLATEGEMMA) != generation) {
+                        throw ModelNotInstalledException()
+                    }
                     created
                 } catch (failure: Throwable) {
                     // A half-initialised native engine must be released, not
@@ -101,6 +108,9 @@ class TranslateGemmaEngine @Inject constructor(
                     runCatching { created?.close() }
                     engine = null
                     if (failure is kotlinx.coroutines.CancellationException) throw failure
+                    // Model replaced mid-load: routing signal, not an init
+                    // failure, so the chain must not poison the engine for it.
+                    if (failure is ModelNotInstalledException) throw failure
                     throw EngineInitException(failure)
                 }
                 engine = newEngine
@@ -128,44 +138,64 @@ class TranslateGemmaEngine @Inject constructor(
             }
         }
         val localEngine = engine ?: throw ModelNotInstalledException()
+        // Long lines are chunked on sentence boundaries and generated chunk
+        // by chunk, so a long input can never overflow the model context and
+        // come back silently cut. Context/glossary ride along on every chunk.
+        if (request.text.length > MAX_INPUT_CHARS) {
+            throw GenerationFailedException("input_too_long: ${request.text.length} chars")
+        }
+        val chunks = LocalTextChunker.chunk(request.text, MAX_CHUNK_CHARS)
+        if (chunks.isEmpty()) throw GenerationFailedException("empty input")
+        if (chunks.size > MAX_CHUNKS) {
+            throw GenerationFailedException("input_too_long: ${chunks.size} chunks")
+        }
         return withContext(Dispatchers.Default) {
             withInference {
-                val conversation = localEngine.createConversation(
-                    ConversationConfig(
-                        systemInstruction = Contents.of(systemInstructionFor(request.arabicMode)),
-                        samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.2),
-                    ),
-                )
-                try {
-                    val prompt = buildPrompt(request)
-                    val sb = conversation.sendMessageAsync(prompt)
-                        .catch { e ->
-                            if (e is CancellationException) throw e
-                            throw GenerationFailedException(e.message ?: "generation failed")
-                        }
-                        .fold(StringBuilder()) { acc, message ->
-                            message.contents.contents
-                                .filterIsInstance<Content.Text>()
-                                .forEach { acc.append(it.text) }
-                            acc
-                        }
-                        .toString()
-                        .trim()
-                    if (sb.isEmpty()) throw GenerationFailedException("empty output")
-                    // Light dictionary pass in Egyptian mode only: glossary
-                    // consistency + known-term fixes. The LLM owns style; the
-                    // dictionary only corrects what it knows, and its
-                    // Egyptian renderings must never touch MSA output.
-                    val polished = if (request.arabicMode == com.gamelingo.mobile.data.settings.ArabicTranslationMode.EGYPTIAN_ARABIC) {
-                        dictionary.get().toEgyptian(request.text, sb)
-                    } else {
-                        sb
-                    }
-                    TranslationResult(translatedText = polished, engineId = ENGINE_ID)
-                } finally {
-                    runCatching { conversation.close() }
+                val parts = ArrayList<String>(chunks.size)
+                for (chunk in chunks) {
+                    parts.add(generateChunk(localEngine, request.copy(text = chunk)))
                 }
+                val joined = parts.joinToString(" ")
+                val polished = if (request.arabicMode == com.gamelingo.mobile.data.settings.ArabicTranslationMode.EGYPTIAN_ARABIC) {
+                    dictionary.get().toEgyptian(request.text, joined)
+                } else {
+                    joined
+                }
+                TranslationResult(translatedText = polished, engineId = ENGINE_ID)
             }
+        }
+    }
+
+    /** One fresh conversation per chunk: history never steers later chunks. */
+    private suspend fun generateChunk(
+        localEngine: Engine,
+        request: TranslationRequest,
+    ): String {
+        val conversation = localEngine.createConversation(
+            ConversationConfig(
+                systemInstruction = Contents.of(systemInstructionFor(request.arabicMode)),
+                samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.2),
+            ),
+        )
+        try {
+            val prompt = buildPrompt(request)
+            val sb = conversation.sendMessageAsync(prompt)
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    throw GenerationFailedException(e.message ?: "generation failed")
+                }
+                .fold(StringBuilder()) { acc, message ->
+                    message.contents.contents
+                        .filterIsInstance<Content.Text>()
+                        .forEach { acc.append(it.text) }
+                    acc
+                }
+                .toString()
+                .trim()
+            if (sb.isEmpty()) throw GenerationFailedException("empty output")
+            return sb
+        } finally {
+            runCatching { conversation.close() }
         }
     }
 
@@ -213,6 +243,15 @@ class TranslateGemmaEngine @Inject constructor(
     companion object {
         const val ENGINE_ID = "translategemma-4b-v1"
         private const val MODEL_FILE = "model.litertlm"
+
+        /** Sentence-chunk budget per generation (chars), far inside context. */
+        private const val MAX_CHUNK_CHARS = 1_200
+
+        /** A line needing more chunks than this is not a subtitle: fail visibly. */
+        private const val MAX_CHUNKS = 16
+
+        /** Sanity cap before chunking: beyond this it is not a subtitle line. */
+        private const val MAX_INPUT_CHARS = 20_000
 
         /**
          * Free RAM the device must keep beyond the model file itself: runtime

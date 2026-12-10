@@ -50,6 +50,17 @@ class AudioUtterancePipelineTest {
         assertTrue(out.isEmpty())
     }
 
+    @Test fun `pre-roll frames reach the recogniser before the voiced frame`() {
+        val seg = UtteranceSegmenter(); val asr = FakeAsr(listOf("no"))
+        val out = mutableListOf<AudioUtterancePipeline.Utterance>()
+        val p = AudioUtterancePipeline(seg, asr, onUtterance = { out += it })
+        feed(p, seg, List(10) { 0 } + List(4) { 5000 } + List(30) { 0 })
+        assertEquals(1, out.size)
+        assertEquals("no", out[0].text)
+        // 9 pre-roll + 4 voiced + 15 hangover frames were fed to the ASR.
+        assertEquals(28, asr.frames)
+    }
+
     @Test fun `empty recognition delivers nothing`() {
         val seg = UtteranceSegmenter(); val asr = FakeAsr(listOf(""))
         val out = mutableListOf<AudioUtterancePipeline.Utterance>()

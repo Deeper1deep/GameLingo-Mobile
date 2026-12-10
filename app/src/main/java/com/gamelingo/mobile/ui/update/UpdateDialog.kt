@@ -25,6 +25,9 @@ import com.gamelingo.mobile.data.update.UpdateError
 import com.gamelingo.mobile.data.update.UpdateUiState
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
  * The update prompt shown over whatever screen is open: changelog and size,
@@ -153,9 +156,16 @@ private fun ReadyDialog(
 ) {
     val context = LocalContext.current
     var launchFailed by remember { mutableStateOf(false) }
-    // Open the system installer as soon as verification succeeds.
+    var verifying by remember { mutableStateOf(true) }
+    // Open the system installer as soon as verification succeeds. The
+    // re-verification hashes (and on mismatch deletes) the whole APK, so it
+    // runs on IO while the dialog shows a visible verifying state; leaving
+    // the composition cancels the effect instead of leaking a scope.
     LaunchedEffect(state.apkPath) {
-        val apk: File? = viewModel.verifiedApk(state)
+        verifying = true
+        val apk: File? = withContext(Dispatchers.IO) { viewModel.verifiedApk(state) }
+        ensureActive()
+        verifying = false
         if (apk != null) {
             try {
                 context.startActivity(viewModel.apkInstaller.installIntent(apk))
@@ -172,12 +182,21 @@ private fun ReadyDialog(
         onDismissRequest = {},
         title = { Text(stringResource(R.string.update_ready_title)) },
         text = {
-            Text(
-                stringResource(
-                    if (launchFailed) R.string.update_ready_failed
-                    else R.string.update_ready_body,
-                ),
-            )
+            Column {
+                Text(
+                    stringResource(
+                        when {
+                            launchFailed -> R.string.update_ready_failed
+                            verifying -> R.string.local_ai_verifying
+                            else -> R.string.update_ready_body
+                        },
+                    ),
+                )
+                if (verifying) {
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
         },
         confirmButton = {},
     )

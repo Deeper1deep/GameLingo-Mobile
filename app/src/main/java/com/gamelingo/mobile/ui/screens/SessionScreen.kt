@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gamelingo.mobile.R
+import com.gamelingo.mobile.core.session.EngineWarmupState
 import com.gamelingo.mobile.core.session.SessionNotice
 import com.gamelingo.mobile.core.session.SessionState
 import com.gamelingo.mobile.core.session.waitingOnRateLimit
@@ -78,6 +79,7 @@ fun SessionScreen(
     val startedAt by sessionViewModel.startedAtMillis.collectAsStateWithLifecycle()
     val count by sessionViewModel.translatedCount.collectAsStateWithLifecycle()
     val sessionError by sessionViewModel.sessionError.collectAsStateWithLifecycle()
+    val engineWarmup by sessionViewModel.engineWarmup.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
     val controller = rememberSessionController()
 
@@ -139,6 +141,27 @@ fun SessionScreen(
                 onDismissError = sessionViewModel::dismissError,
             )
             return@Column
+        }
+
+        // Engine warm-up state: capture already runs; this only explains a
+        // slow first translation (or a warm-up that failed without ending
+        // the session). Text, not colour alone, carries the meaning.
+        when (engineWarmup) {
+            EngineWarmupState.WARMING -> StatusChip(
+                label = stringResource(R.string.session_warmup_warming),
+                tone = StatusTone.Info,
+                pulsing = true,
+            )
+            EngineWarmupState.READY -> StatusChip(
+                label = stringResource(R.string.session_warmup_ready),
+                tone = StatusTone.Success,
+            )
+            EngineWarmupState.FAILED -> Text(
+                text = stringResource(R.string.session_warmup_failed),
+                style = MaterialTheme.typography.bodySmall,
+                color = GlColors.Error,
+            )
+            EngineWarmupState.IDLE -> Unit
         }
 
         // Duration and count

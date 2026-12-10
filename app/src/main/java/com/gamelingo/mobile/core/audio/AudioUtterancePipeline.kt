@@ -7,7 +7,12 @@ package com.gamelingo.mobile.core.audio
  *
  * Only FINAL utterance text is delivered to [onUtterance]; partial text goes to
  * [onPartial] for display or diagnostics. Utterance ids come from the
- * segmenter and stay stable from start to final.
+ * segmenter and stay stable from start to final. A stable partial is
+ * deliberately NOT delivered as an utterance: downstream treats an audio
+ * line as final (it is translated and hidden on a display timer), so
+ * publishing a partial would spend a translation on unfinished text and
+ * could hide its own final. The segmenter's pre-roll is fed to the
+ * recogniser first, so the quiet onset of the first word is not clipped.
  */
 class AudioUtterancePipeline(
     private val segmenter: UtteranceSegmenter,
@@ -35,7 +40,13 @@ class AudioUtterancePipeline(
         val wasActive = inUtterance
         val events = segmenter.accept(frame, nowMillis)
         val started = events.firstOrNull { it is UtteranceSegmenter.Event.Started } as? UtteranceSegmenter.Event.Started
-        if (started != null) { inUtterance = true; activeId = started.utteranceId }
+        if (started != null) {
+            inUtterance = true
+            activeId = started.utteranceId
+            // Pre-roll first: the audio just before the VAD fired, so the
+            // recogniser hears the whole first word, not its loud half.
+            for (preFrame in started.preRoll) asr.acceptFrame(preFrame)
+        }
         if (wasActive || started != null) {
             asr.acceptFrame(frame)?.let { if (!it.isFinal && it.text.isNotBlank()) onPartial(activeId, it.text) }
         }

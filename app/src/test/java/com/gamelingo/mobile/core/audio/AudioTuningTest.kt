@@ -10,8 +10,8 @@ class AudioTuningTest {
     private fun device(ram: Long = 8000, cores: Int = 8, battery: Int = 80, saver: Boolean = false, thermal: Int = 0, low: Boolean = false) =
         DeviceSnapshot(ram, ram / 2, cores, low, battery, false, saver, thermal, marianInstalled = true, gemmaInstalled = false)
 
-    @Test fun `balanced reproduces the pre-profile constants exactly`() {
-        assertEquals(AudioTuning(450, 12_000, 400), AudioTuningPolicy.tuningFor(OptimizationProfile.BALANCED))
+    @Test fun `balanced keeps the pre-profile timing with a queue under the ceiling`() {
+        assertEquals(AudioTuning(450, 12_000, 40), AudioTuningPolicy.tuningFor(OptimizationProfile.BALANCED))
     }
 
     @Test fun `low latency closes utterances sooner and queues less than best quality`() {
@@ -24,8 +24,22 @@ class AudioTuningTest {
 
     @Test fun `battery saver bounds work with the smallest queue`() {
         val b = AudioTuningPolicy.tuningFor(OptimizationProfile.BATTERY_SAVER)
-        assertEquals(150, b.frameQueueCapacity)
+        assertEquals(15, b.frameQueueCapacity)
         assertTrue(b.maxUtteranceMillis <= 8_000)
+    }
+
+    @Test fun `no profile asks for more queue than the controller ceiling`() {
+        // AudioTranslationController clamps to MAX_QUEUED_FRAMES = 50; a
+        // profile above that would promise buffering that never happens.
+        assertEquals(50, AudioTuningPolicy.MAX_FRAME_QUEUE_CAPACITY)
+        for (profile in OptimizationProfile.entries) {
+            val capacity = AudioTuningPolicy.tuningFor(profile).frameQueueCapacity
+            assertTrue("$profile queue $capacity", capacity in 1..AudioTuningPolicy.MAX_FRAME_QUEUE_CAPACITY)
+        }
+        assertEquals(
+            AudioTuningPolicy.MAX_FRAME_QUEUE_CAPACITY,
+            AudioTuningPolicy.tuningFor(OptimizationProfile.BEST_QUALITY).frameQueueCapacity,
+        )
     }
 
     @Test fun `smart auto follows the device snapshot`() {

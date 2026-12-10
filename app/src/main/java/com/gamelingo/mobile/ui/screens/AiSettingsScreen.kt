@@ -325,6 +325,8 @@ private fun LocalAiSection(viewModel: SettingsViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val testResult by viewModel.localTestResult.collectAsStateWithLifecycle()
     val testRunning by viewModel.localTestRunning.collectAsStateWithLifecycle()
+    val modelSpecs by viewModel.localModelSpecs.collectAsStateWithLifecycle()
+    val localAiVerifying by viewModel.localAiVerifying.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { viewModel.refreshLocalAiStates() }
 
@@ -349,7 +351,22 @@ private fun LocalAiSection(viewModel: SettingsViewModel) {
         onCheckedChange = viewModel::setGemmaHdOptIn,
     )
 
-    for (spec in viewModel.localModelSpecs()) {
+    if (localAiVerifying) {
+        // Re-reading model states can hash large files on IO; say so instead
+        // of leaving the section looking idle.
+        Text(
+            text = stringResource(R.string.local_ai_verifying),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        LinearProgressIndicator(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+        )
+    }
+
+    for (spec in modelSpecs) {
         LocalModelCard(
             spec = spec,
             state = states[spec.id] ?: LocalAiModelState.NotInstalled,
@@ -508,6 +525,7 @@ private fun aiTestMessage(result: AiTestResult): String = when (result) {
     AiTestResult.NoKey -> stringResource(R.string.ai_test_no_key)
     AiTestResult.NoConsent -> stringResource(R.string.ai_test_no_consent)
     AiTestResult.BadKey -> stringResource(R.string.ai_test_bad_key)
+    AiTestResult.BadRequest -> stringResource(R.string.ai_test_bad_request)
     AiTestResult.Quota -> stringResource(R.string.ai_test_quota)
     AiTestResult.Unavailable -> stringResource(R.string.ai_test_unavailable)
     AiTestResult.Timeout -> stringResource(R.string.ai_test_timeout)

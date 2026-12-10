@@ -105,9 +105,20 @@ class EgyptianDictionary private constructor(
             )
         }
 
-        /** Lowercase, collapse whitespace, strip surrounding punctuation for stable matching. */
+        /**
+         * Lowercase and actually strip punctuation for stable matching:
+         * "Watch out!", "watch out" and "go, go, go" must land on the same
+         * key as their dictionary entries. Apostrophes join ("don't" ->
+         * "dont", matching a term written either way); every other
+         * punctuation mark becomes a word separator ("well-known" ->
+         * "well known").
+         */
         internal fun normalizeEn(text: String): String =
-            text.trim().lowercase().replace(Regex("\\s+"), " ")
+            text.lowercase()
+                .replace("'", "")
+                .replace("\u2019", "")
+                .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+                .trim()
 
         /**
          * Arabic LETTERS only. The IsArabic script block also matches punctuation
@@ -117,8 +128,22 @@ class EgyptianDictionary private constructor(
         private fun isArabicLetter(c: Char) = Character.isLetter(c) || c in '\u064B'..'\u0652'
     }
 
-    /** Full-line override for a stock game line, or null when no override exists. */
-    fun overrideFor(englishSource: String): String? = lineOverrides[normalizeEn(englishSource)]
+    /**
+     * Full-line override for a stock game line, or null when no override exists.
+     * Matching ignores punctuation, so the source's own terminal mark is
+     * re-applied to the rendering: "holy shit!" keeps its "!" and the plain
+     * "holy shit" does not gain one, even though both share one entry.
+     */
+    fun overrideFor(englishSource: String): String? {
+        val base = lineOverrides[normalizeEn(englishSource)] ?: return null
+        val stripped = base.trimEnd('!', '؟', '?', '.')
+        return when (englishSource.trim().lastOrNull()) {
+            '!' -> "$stripped!"
+            '?' -> "$stripped؟"
+            '.' -> "$stripped."
+            else -> stripped
+        }
+    }
 
     /** Renderings of dictionary terms found in [englishSource] (word-boundary match). */
     fun glossaryTerms(englishSource: String): Map<String, String> =
@@ -177,7 +202,7 @@ class EgyptianDictionary private constructor(
         val normalizedEn = normalizeEn(englishSource)
         // Profanity upgrades first: they only fire when the source really has the marker.
         for (upgrade in profanityUpgrades) {
-            if (containsEnPhrase(normalizedEn, upgrade.marker)) {
+            if (containsEnPhrase(normalizedEn, normalizeEn(upgrade.marker))) {
                 out = replaceArabic(out, upgrade.msa, upgrade.egy)
             }
         }
@@ -192,11 +217,12 @@ class EgyptianDictionary private constructor(
     /** Whether the source carries profanity the engine must preserve, never soften. */
     fun sourceHasProfanity(englishSource: String): Boolean {
         val normalized = normalizeEn(englishSource)
-        return profanityMarkers.any { containsEnPhrase(normalized, it) }
+        return profanityMarkers.any { containsEnPhrase(normalized, normalizeEn(it)) }
     }
 
     /** Word-boundary phrase match for English (ASCII letters/digits). */
     internal fun containsEnPhrase(haystack: String, needle: String): Boolean {
+        if (needle.isEmpty()) return false
         var idx = haystack.indexOf(needle)
         while (idx >= 0) {
             val before = idx == 0 || !haystack[idx - 1].isLetterOrDigit()

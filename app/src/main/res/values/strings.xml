@@ -285,6 +285,9 @@
     <string name="session_engine_none">لسه</string>
     <string name="session_from_cache">من الكاش</string>
     <string name="session_stop">إيقاف الجلسة</string>
+    <string name="session_warmup_warming">بنجهّز محرك الترجمة… الالتقاط شغّال، وأول ترجمة ممكن تتأخر شوية</string>
+    <string name="session_warmup_ready">محرك الترجمة جاهز</string>
+    <string name="session_warmup_failed">تجهيز محرك الترجمة ما كملش؛ الجلسة شغّالة وهنحاول مع أول جملة أو بمحرك بديل</string>
     <string name="session_overlay_hint">النافذة العائمة بتظهر فوق اللعبة طول ما الجلسة شغّالة، وتقدر تحركها بإيدك.</string>
     <string name="engine_label_online">Gemini (أونلاين)</string>
     <string name="engine_label_local">ML Kit (محلي)</string>
@@ -391,10 +394,7 @@
     <!-- Translation settings -->
     <string name="tr_languages_title">اللغات</string>
     <string name="tr_source">اللغة الأصلية</string>
-    <string name="tr_source_value">الإنجليزية</string>
     <string name="tr_target">اللغة المستهدفة</string>
-    <string name="tr_target_value">العربية</string>
-    <string name="tr_fixed_hint">اللغات واللهجة ثابتة في الإصدار ده: إنجليزي ← عامية مصرية.</string>
     <string name="tr_style_value">طبيعية</string>
     <string name="tr_style_note">أسلوب الترجمة ثابت (طبيعي) حاليًا. اختيار أسلوب تاني مش متاح لسه.</string>
     <string name="tr_context_title">الاحتفاظ بالسياق</string>
@@ -424,6 +424,7 @@
     <string name="ai_test_no_key">حط مفتاح API الأول</string>
     <string name="ai_test_no_consent">فعّل الترجمة السحابية الأول</string>
     <string name="ai_test_bad_key">المفتاح مرفوض: غلط أو منتهي أو محظور</string>
+    <string name="ai_test_bad_request">الخدمة رفضت الطلب نفسه (400)، مش المفتاح ولا الشبكة. حدّث التطبيق أو جرّب تاني</string>
     <string name="ai_test_quota">تجاوزت الحد المسموح للمفتاح. استنى شوية وجرّب تاني</string>
     <string name="ai_test_unavailable">خدمة Gemini مش متاحة دلوقتي</string>
     <string name="ai_test_timeout">انتهت مهلة الطلب. زوّد المهلة أو جرّب شبكة أحسن</string>

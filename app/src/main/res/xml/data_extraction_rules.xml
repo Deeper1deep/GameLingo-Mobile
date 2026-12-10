@@ -1,10 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 12+: cloud backup and device-to-device transfer. -->
+<!-- Android 12+: cloud backup and device-to-device transfer.
+     gamelingo_settings may still contain a legacy plaintext API key until the
+     one-time migration has run, and gamelingo.db is the private translation
+     history. Exclude both (and the Keystore-bound secret store) from cloud
+     backup, so no cloud copy is made before migration. -->
 <data-extraction-rules>
     <cloud-backup>
+        <exclude domain="file" path="datastore/gamelingo_settings.preferences_pb" />
         <exclude domain="file" path="datastore/gamelingo_secrets.preferences_pb" />
+        <exclude domain="database" path="gamelingo.db" />
+        <exclude domain="database" path="gamelingo.db-wal" />
+        <exclude domain="database" path="gamelingo.db-shm" />
+        <exclude domain="database" path="gamelingo.db-journal" />
         <exclude domain="file" path="local_ai" />
     </cloud-backup>
+    <!-- Device-to-device transfer is a user-initiated local migration, so
+         settings and history may move with the user (the key migration runs
+         on the new device). The Keystore-bound secret store and the large
+         re-downloadable models never transfer. -->
     <device-transfer>
         <exclude domain="file" path="datastore/gamelingo_secrets.preferences_pb" />
         <exclude domain="file" path="local_ai" />

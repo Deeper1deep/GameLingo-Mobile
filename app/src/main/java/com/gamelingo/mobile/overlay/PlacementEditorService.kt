@@ -49,6 +49,13 @@ class PlacementEditorService : Service() {
     private var root: FrameLayout? = null
     private var editor: PlacementEditorView? = null
 
+    /**
+     * Set synchronously in onStartCommand, before the show coroutine runs:
+     * a second start while the first show is still awaiting settings must
+     * not launch a second overlay. Cleared on destroy/failure.
+     */
+    @Volatile private var showing = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -57,7 +64,21 @@ class PlacementEditorService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (root == null) scope.launch { show() }
+        if (!showing) {
+            showing = true
+            scope.launch {
+                try {
+                    show()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    android.util.Log.w("PlacementEditor", "show failed", error)
+                    removeRoot()
+                    showing = false
+                    stopSelf()
+                }
+            }
+        }
         return START_NOT_STICKY
     }
 
@@ -149,8 +170,11 @@ class PlacementEditorService : Service() {
         }
         try {
             wm.addView(container, params)
+            // Reference the view the moment it is added, before any further
+            // step can fail, so cleanup can always reach it.
             root = container
         } catch (e: Exception) {
+            showing = false
             stopSelf()
         }
     }
@@ -207,9 +231,16 @@ class PlacementEditorService : Service() {
         }
     }
 
-    override fun onDestroy() {
-        runCatching { root?.let { windowManager?.removeView(it) } }
+    /** Removes the overlay window if it was added; safe to call more than once. */
+    private fun removeRoot() {
+        val view = root
         root = null
+        if (view != null) runCatching { windowManager?.removeView(view) }
+    }
+
+    override fun onDestroy() {
+        showing = false
+        removeRoot()
         editor = null
         scope.cancel()
         super.onDestroy()

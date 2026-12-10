@@ -34,6 +34,19 @@ enum class SessionNotice {
 }
 
 /**
+ * Engine warm-up at session start (model load/download via ensureReady),
+ * kept apart from [SessionState]: capture runs while this is WARMING, and a
+ * FAILED warm-up does not end the session — the first line still goes
+ * through the normal path, including any fallback engine.
+ */
+enum class EngineWarmupState {
+    IDLE,
+    WARMING,
+    READY,
+    FAILED,
+}
+
+/**
  * The reason a session went to ERROR. Kept apart from the session state
  * itself: the teardown that follows a failure flips the state back to
  * STOPPED, but the user must still see WHY the session died, so the reason
@@ -249,6 +262,7 @@ object TranslationSessionBus {
         generationCounter.incrementAndGet()
         presence.reset()
         _error.value = null
+        _engineWarmup.value = EngineWarmupState.IDLE
         if (_state.value != SessionState.RUNNING) {
             _startedAtMillis.value = System.currentTimeMillis()
             _translatedCount.value = 0
@@ -266,6 +280,7 @@ object TranslationSessionBus {
         _translatedLine.value = null
         _translationFailure.value = null
         _notice.value = null
+        _engineWarmup.value = EngineWarmupState.IDLE
         _lateResults.value = 0
         _lateShown.value = 0
         _confidenceReadings.value = 0
@@ -556,6 +571,22 @@ object TranslationSessionBus {
 
     fun onWorkerStatus(status: WorkerStatus) {
         _workerStatus.value = status
+    }
+
+    private val _engineWarmup = MutableStateFlow(EngineWarmupState.IDLE)
+
+    /** Warm-up progress of the selected engine for the running session. */
+    val engineWarmup: StateFlow<EngineWarmupState> = _engineWarmup.asStateFlow()
+
+    /**
+     * Publishes a warm-up transition for session [generation]. A result from
+     * a previous session (slow model load finishing after a restart) is
+     * dropped instead of marking the new session ready/failed.
+     */
+    fun onEngineWarmup(state: EngineWarmupState, generation: Long) {
+        if (generation != generationCounter.get()) return
+        if (state != EngineWarmupState.IDLE && _state.value != SessionState.RUNNING) return
+        _engineWarmup.value = state
     }
 
     /** Buffer for the lossless worker line stream (~10 s of fast dialogue). */

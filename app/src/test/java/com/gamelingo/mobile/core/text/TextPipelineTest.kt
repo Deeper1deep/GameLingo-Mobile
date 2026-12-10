@@ -107,6 +107,24 @@ class TextStabilityTrackerTest {
     }
 
     @Test
+    fun `a typewriter line still growing is not stable until it settles`() {
+        val tracker = TextStabilityTracker()
+        assertFalse(tracker.offer("We need to get out"))
+        // Longer prefix, however long: still revealing, not settled.
+        assertFalse(tracker.offer("We need to get out of here"))
+        assertTrue(tracker.offer("We need to get out of here"))
+    }
+
+    @Test
+    fun `a changed number must be confirmed before it is stable`() {
+        val tracker = TextStabilityTracker()
+        assertFalse(tracker.offer("Reach level 5"))
+        assertTrue(tracker.offer("Reach level 5"))
+        assertFalse(tracker.offer("Reach level 6"))
+        assertTrue(tracker.offer("Reach level 6"))
+    }
+
+    @Test
     fun `empty input resets the tracker`() {
         val tracker = TextStabilityTracker(requiredReadings = 1)
         assertFalse(tracker.offer("   "))
@@ -190,5 +208,51 @@ class DeduplicatorTest {
         dedup.touch()
         now = 1_500L
         assertFalse(dedup.shouldDeliver("Capture the flag"))
+    }
+
+    @Test
+    fun `a changed number is delivered again`() {
+        val dedup = Deduplicator()
+        assertTrue(dedup.shouldDeliver("Reach level 5"))
+        assertTrue(dedup.shouldDeliver("Reach level 6"))
+        assertFalse(dedup.shouldDeliver("Reach level 6"))
+    }
+
+    @Test
+    fun `a changed negation is delivered again`() {
+        val dedup = Deduplicator()
+        assertTrue(dedup.shouldDeliver("You should go to the door"))
+        assertTrue(dedup.shouldDeliver("You should not go to the door"))
+    }
+
+    @Test
+    fun `a clearly longer finished line is delivered at once`() {
+        val dedup = Deduplicator()
+        assertTrue(dedup.shouldDeliver("We need to get out of here right now"))
+        assertTrue(dedup.shouldDeliver("We need to get out of here right now before they find us"))
+    }
+
+    @Test
+    fun `a correction is delivered once it stabilises and cannot ping-pong`() {
+        val dedup = Deduplicator()
+        assertTrue(dedup.shouldDeliver("Joel it is nice but I"))
+        assertFalse(dedup.shouldDeliver("Joel it is nlce but I"))
+        assertTrue(dedup.shouldDeliver("Joel it is nlce but I"))
+        // Back to the earlier reading: already delivered, never again.
+        assertFalse(dedup.shouldDeliver("Joel it is nice but I"))
+        assertFalse(dedup.shouldDeliver("Joel it is nice but I"))
+    }
+
+    @Test
+    fun `a similar non-matching reading does not renew the expiry window`() {
+        var now = 0L
+        val dedup = Deduplicator(expiryMs = 1_000L, clock = { now })
+        assertTrue(dedup.shouldDeliver("Capture the flag now"))
+        now = 800L
+        assertFalse(dedup.shouldDeliver("Capture the flag noww"))
+        // Past the original window: a genuine repeat, even though a similar
+        // reading was seen at 800 ms.
+        now = 1_100L
+        assertTrue(dedup.shouldDeliver("Capture the flag now"))
     }
 }

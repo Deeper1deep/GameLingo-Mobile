@@ -18,6 +18,9 @@ interface LocalAiRouter {
     /** Translates fully on-device; never touches the network. */
     suspend fun translate(request: TranslationRequest): TranslationResult
 
+    /** Session boundary: forget per-session failure state (e.g. poisoned engines). */
+    fun resetForNewSession() = Unit
+
     /** Releases warm model resources. */
     fun close()
 }

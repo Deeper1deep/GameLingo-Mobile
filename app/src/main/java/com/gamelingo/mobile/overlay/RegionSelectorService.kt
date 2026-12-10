@@ -54,12 +54,27 @@ class RegionSelectorService : Service() {
     private var settings = AppSettings()
     private var snapshotMode = false
 
+    /**
+     * Set synchronously in onStartCommand, before the show coroutine runs:
+     * a second start while the first show is still awaiting settings or a
+     * snapshot must not launch a second overlay. Cleared on destroy/failure.
+     */
+    @Volatile private var showing = false
+
+    /** Snapshot bitmap handed over by FrameSnapshotBus; owned here, recycled on destroy. */
+    private var snapshotBitmap: android.graphics.Bitmap? = null
+
     private suspend fun awaitSnapshot(): android.graphics.Bitmap? {
         com.gamelingo.mobile.capture.FrameSnapshotBus.wanted = true
         repeat(30) {
-            com.gamelingo.mobile.capture.FrameSnapshotBus.take()?.let { return it }
+            com.gamelingo.mobile.capture.FrameSnapshotBus.take()?.let {
+                // Ownership transferred by take(): this service recycles it.
+                snapshotBitmap = it
+                return it
+            }
             kotlinx.coroutines.delay(100)
         }
+        com.gamelingo.mobile.capture.FrameSnapshotBus.wanted = false
         return null
     }
 
@@ -75,7 +90,23 @@ class RegionSelectorService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (root == null) scope.launch { show() }
+        if (!showing) {
+            showing = true
+            scope.launch {
+                try {
+                    show()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    // Partial cleanup: whatever was already added comes down,
+                    // so a failed show never leaves half an overlay behind.
+                    android.util.Log.w("RegionSelector", "show failed", error)
+                    removeRoot()
+                    showing = false
+                    stopSelf()
+                }
+            }
+        }
         return START_NOT_STICKY
     }
 
@@ -115,6 +146,7 @@ class RegionSelectorService : Service() {
             val frame = awaitSnapshot()
             if (frame == null) {
                 Toast.makeText(this, R.string.region_need_frame, Toast.LENGTH_LONG).show()
+                showing = false
                 stopSelf()
                 return
             }
@@ -193,11 +225,14 @@ class RegionSelectorService : Service() {
         }
         try {
             wm.addView(container, params)
+            // Reference the view the moment it is added, before any further
+            // step can fail, so cleanup can always reach it.
+            root = container
         } catch (e: Exception) {
+            showing = false
             stopSelf()
             return
         }
-        root = container
 
         if (settings.regionPreview) startPreview(view, sw, sh)
     }
@@ -318,12 +353,24 @@ class RegionSelectorService : Service() {
         }
     }
 
+    /** Removes the overlay window if it was added; safe to call more than once. */
+    private fun removeRoot() {
+        val view = root
+        root = null
+        if (view != null) runCatching { windowManager?.removeView(view) }
+    }
+
     override fun onDestroy() {
+        showing = false
+        // Drops only an untaken snapshot; the one this selector holds is
+        // ours and is recycled below, after its view is off screen.
         com.gamelingo.mobile.capture.FrameSnapshotBus.clear()
         RegionPreviewBus.setCandidate(null)
-        runCatching { root?.let { windowManager?.removeView(it) } }
-        root = null
+        removeRoot()
         selector = null
+        hint = null
+        snapshotBitmap?.let { if (!it.isRecycled) it.recycle() }
+        snapshotBitmap = null
         scope.cancel()
         super.onDestroy()
     }
