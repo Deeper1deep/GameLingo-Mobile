@@ -244,7 +244,7 @@ class LocalEgyptianQualityTest {
 
     @Test fun `v6 egyptian glossary and character names feed pre-translation hints`() {
         val dict = dictionary()
-        assertEquals(6, dict.version)
+        assertEquals(7, dict.version)
         val egyHints = dict.glossaryTerms("Niko, your health is low, grab the loot!", egy)
         assertEquals("الصحة", egyHints["health"])
         assertEquals("الغنايم", egyHints["loot"])
