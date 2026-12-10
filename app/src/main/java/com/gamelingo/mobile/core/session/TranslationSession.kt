@@ -267,6 +267,7 @@ object TranslationSessionBus {
     val error: StateFlow<SessionError?> = _error.asStateFlow()
 
     fun onSessionStarted() {
+        com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.beginSession()
         generationCounter.incrementAndGet()
         presence.reset()
         _error.value = null
@@ -279,6 +280,7 @@ object TranslationSessionBus {
     }
 
     fun onSessionStopped() {
+        com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.endSession()
         generationCounter.incrementAndGet()
         presence.reset()
         _state.value = SessionState.STOPPED
