@@ -50,6 +50,7 @@ import com.gamelingo.mobile.core.text.TextNormalizer
 import com.gamelingo.mobile.core.text.TextStabilityTracker
 import com.gamelingo.mobile.data.settings.AppSettings
 import com.gamelingo.mobile.data.settings.SettingsRepository
+import com.gamelingo.mobile.data.settings.withActiveProfile
 import com.gamelingo.mobile.ocr.TextRecognizerEngine
 import com.gamelingo.mobile.overlay.OverlayService
 import com.google.mlkit.vision.common.InputImage
@@ -329,7 +330,7 @@ class ScreenCaptureService : Service() {
         settingsJob?.cancel()
         settingsJob = serviceScope.launch {
             try {
-                settingsRepository.settings.collect { cachedSettings = it }
+                settingsRepository.settings.collect { cachedSettings = it.withActiveProfile() }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -656,7 +657,7 @@ class ScreenCaptureService : Service() {
             // read. A failing DataStore surfaces as a session error through
             // the collector, not as a silently dead loop.
             val settings = cachedSettings ?: try {
-                settingsRepository.settings.first().also { cachedSettings = it }
+                settingsRepository.settings.first().withActiveProfile().also { cachedSettings = it }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -956,6 +957,15 @@ class ScreenCaptureService : Service() {
                     presenceText = subtitle ?: OcrReadingOrder.joinText(
                         shifted.filter { SubtitleBlockScorer.isReadable(it) },
                     )
+                    if (subtitle.isNullOrEmpty() && !presenceText.isNullOrBlank()) {
+                        // Readable text was on screen but the scorer
+                        // rejected every block: a held-back reading, counted
+                        // so "corner dialogue never translates" is visible.
+                        com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
+                            reason = com.gamelingo.mobile.core.diagnostics.LostLineReason.OCR_REJECTED,
+                            sourceChars = presenceText?.length ?: 0,
+                        )
+                    }
                     subtitle.orEmpty()
                 }
             } else {
@@ -1010,9 +1020,19 @@ class ScreenCaptureService : Service() {
             TranslationSessionBus.onConfidenceSample(readConfidence != null)
             if (settings.ignoreUnstableText && !stabilityTracker.offer(text, readConfidence)) {
                 TranslationSessionBus.onUnstableRejected()
+                com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
+                    reason = com.gamelingo.mobile.core.diagnostics.LostLineReason.OCR_UNSTABLE,
+                    sourceChars = text.length,
+                )
                 return
             }
-            if (settings.dedupEnabled && !deduplicator.shouldDeliver(text)) return
+            if (settings.dedupEnabled && !deduplicator.shouldDeliver(text)) {
+                com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
+                    reason = com.gamelingo.mobile.core.diagnostics.LostLineReason.DEDUPED,
+                    sourceChars = text.length,
+                )
+                return
+            }
 
             // Colours only for a line that is really being published (new
             // text), and only when the user asked: the pixel pass is cheap

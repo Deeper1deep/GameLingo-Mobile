@@ -117,6 +117,7 @@ object PipelineTrace {
     /** Plain-text summary for sharing. Contains no subtitle content. */
     fun export(): String = buildString {
         appendLine("GameLingo pipeline trace (metadata only, no subtitle text)")
+        append(LostLineDiagnostics.export())
         appendLine("not recorded: token ids, attention masks, model-internal tensors, raw OCR text (opt-in not implemented)")
         for (o in ocrSnapshot()) {
             appendLine(

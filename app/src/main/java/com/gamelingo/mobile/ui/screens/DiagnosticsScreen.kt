@@ -154,6 +154,66 @@ fun DiagnosticsScreen(liveClock: Boolean = true) {
             }
         }
 
+        // Why lines were lost, by reason: the answer to "a sentence was
+        // never translated" without a logcat. Counts only, never text.
+        SectionHeader(stringResource(R.string.diag_section_lost))
+        GlCard {
+            val lostSummary = com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.summary()
+            val lastSession = com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics
+                .lastSessionSummary()
+            HintText(
+                stringResource(
+                    R.string.diag_lost_summary_fmt,
+                    lostSummary.shown,
+                    lostSummary.lost,
+                    lostRateText(lostSummary.lostRate),
+                ),
+            )
+            if (lostSummary.byReason.isEmpty()) {
+                HintText(stringResource(R.string.diag_lost_none))
+            } else {
+                lostSummary.byReason.entries
+                    .sortedByDescending { it.value }
+                    .forEach { (reason, count) ->
+                        HintText(
+                            stringResource(
+                                R.string.diag_lost_reason_fmt,
+                                stringResource(lostReasonLabel(reason)),
+                                count,
+                            ),
+                        )
+                    }
+            }
+            lostSummary.readingLevel.entries
+                .sortedByDescending { it.value }
+                .forEach { (reason, count) ->
+                    HintText(
+                        stringResource(
+                            R.string.diag_reading_fmt,
+                            stringResource(lostReasonLabel(reason)),
+                            count,
+                        ),
+                    )
+                }
+            lastSession?.let { last ->
+                HintText(
+                    stringResource(
+                        R.string.diag_lost_last_session_fmt,
+                        last.shown,
+                        last.lost,
+                        lostRateText(last.lostRate),
+                    ),
+                )
+            }
+            val diagContext = LocalContext.current
+            HintText(stringResource(R.string.diag_export_hint))
+            GlButton(
+                text = stringResource(R.string.diag_export),
+                onClick = { shareDiagnosticsReport(diagContext) },
+                style = GlButtonStyle.Secondary,
+            )
+        }
+
         SectionHeader(stringResource(R.string.diag_section_timing))
         GlCard {
             val endToEnd = PipelineTiming.lastEndToEndMs()
@@ -222,6 +282,55 @@ private fun ago(timestampMillis: Long, now: Long): String =
         val seconds = ((now - timestampMillis) / 1_000L).coerceAtLeast(0L)
         stringResource(R.string.diag_ago_fmt, seconds)
     }
+
+@Composable
+private fun lostRateText(rate: Double): String =
+    if (rate < 0) {
+        stringResource(R.string.diag_lost_rate_na)
+    } else {
+        "%.0f%%".format(java.util.Locale.ROOT, rate * 100)
+    }
+
+private fun lostReasonLabel(
+    reason: com.gamelingo.mobile.core.diagnostics.LostLineReason,
+): Int = when (reason) {
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.OCR_REJECTED -> R.string.diag_reason_ocr_rejected
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.OCR_UNSTABLE -> R.string.diag_reason_ocr_unstable
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.DEDUPED -> R.string.diag_reason_deduped
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.QUEUE_EXPIRED -> R.string.diag_reason_queue_expired
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.QUEUE_OVERFLOW -> R.string.diag_reason_queue_overflow
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.RATE_LIMIT_PARKED -> R.string.diag_reason_rate_limit
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.ENGINE_ERROR -> R.string.diag_reason_engine_error
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.QUOTA -> R.string.diag_reason_quota
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.OFFLINE_NO_LOCAL -> R.string.diag_reason_offline
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.QUALITY_REJECTED -> R.string.diag_reason_quality
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.SUPERSEDED -> R.string.diag_reason_superseded
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.SESSION_STOPPED -> R.string.diag_reason_stopped
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.RETRIES_EXHAUSTED -> R.string.diag_reason_retries
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.UNKNOWN -> R.string.diag_reason_unknown
+}
+
+/** Shares the metadata-only diagnostics report (reasons, timings; no game text). */
+private fun shareDiagnosticsReport(context: android.content.Context) {
+    runCatching {
+        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(
+                android.content.Intent.EXTRA_SUBJECT,
+                context.getString(R.string.diag_export_title),
+            )
+            putExtra(
+                android.content.Intent.EXTRA_TEXT,
+                com.gamelingo.mobile.core.diagnostics.PipelineTrace.export(),
+            )
+        }
+        context.startActivity(
+            android.content.Intent.createChooser(
+                intent, context.getString(R.string.diag_export_title),
+            ),
+        )
+    }.onFailure { android.util.Log.w("Diagnostics", "diagnostics export failed", it) }
+}
 
 /** Offers the geometry report through the share sheet. */
 private fun shareGeometryReport(context: android.content.Context) {

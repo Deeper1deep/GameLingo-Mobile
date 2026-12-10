@@ -42,6 +42,11 @@ fun TranslationSettingsScreen(
         suggestions = com.gamelingo.mobile.core.context.SuggestionPool
             .suggestions(settings.userGlossaryTerms.map { it.en }),
         onDismissSuggestion = com.gamelingo.mobile.core.context.SuggestionPool::dismiss,
+        onCreateProfile = viewModel::createGameProfile,
+        onActivateProfile = viewModel::setActiveGameProfile,
+        onDeleteProfile = viewModel::deleteGameProfile,
+        onSaveProfileNames = viewModel::setGameProfileCharacterNames,
+        onAddProfileTerm = viewModel::addGameProfileTerm,
     )
 }
 
@@ -56,6 +61,11 @@ fun TranslationSettingsContent(
     onShowOriginal: (Boolean) -> Unit,
     suggestions: List<String> = emptyList(),
     onDismissSuggestion: (String) -> Unit = {},
+    onCreateProfile: (String) -> Unit = {},
+    onActivateProfile: (String?) -> Unit = {},
+    onDeleteProfile: (String) -> Unit = {},
+    onSaveProfileNames: (String, String) -> Unit = { _, _ -> },
+    onAddProfileTerm: (String, String, String) -> Unit = { _, _, _ -> },
 ) {
     SettingsColumn {
         SectionHeader(stringResource(R.string.tr_languages_title))
@@ -211,6 +221,112 @@ fun TranslationSettingsContent(
                 modifier = Modifier.padding(top = GlSpacing.sm),
             ) {
                 Text(stringResource(R.string.user_glossary_add))
+            }
+        }
+
+        // Per-game profiles: manual switching (no usage-access permission),
+        // last used remembered. Profile overrides win over globals.
+        SectionHeader(stringResource(R.string.game_profiles_title))
+        GlCard {
+            HintText(stringResource(R.string.game_profiles_hint))
+            if (settings.gameProfiles.isEmpty()) {
+                HintText(stringResource(R.string.game_profiles_none))
+            }
+            settings.gameProfiles.forEach { profile ->
+              androidx.compose.runtime.key(profile.id) {
+                val isActive = profile.id == settings.activeGameProfileId
+                androidx.compose.foundation.layout.Row(
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = GlSpacing.sm),
+                ) {
+                    Text(
+                        text = if (isActive) {
+                            "${profile.name} · ${stringResource(R.string.game_profile_active)}"
+                        } else {
+                            profile.name
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!isActive) {
+                        TextButton(onClick = { onActivateProfile(profile.id) }) {
+                            Text(stringResource(R.string.game_profile_activate))
+                        }
+                    }
+                    TextButton(onClick = { onDeleteProfile(profile.id) }) {
+                        Text(stringResource(R.string.game_profile_delete))
+                    }
+                }
+                HintText(
+                    stringResource(
+                        R.string.game_profile_summary_fmt,
+                        profile.glossaryTerms.size,
+                        profile.characterNames.size,
+                    ),
+                )
+                if (isActive) {
+                    var namesCsv by remember(profile.id) {
+                        mutableStateOf(profile.characterNames.joinToString(", "))
+                    }
+                    OutlinedTextField(
+                        value = namesCsv,
+                        onValueChange = { namesCsv = it },
+                        label = { Text(stringResource(R.string.game_profile_names_hint)) },
+                        modifier = Modifier.padding(top = GlSpacing.sm),
+                    )
+                    TextButton(onClick = { onSaveProfileNames(profile.id, namesCsv) }) {
+                        Text(stringResource(R.string.game_profile_save_names))
+                    }
+                    var termEn by remember(profile.id) { mutableStateOf("") }
+                    var termAr by remember(profile.id) { mutableStateOf("") }
+                    OutlinedTextField(
+                        value = termEn,
+                        onValueChange = { termEn = it },
+                        label = { Text(stringResource(R.string.game_profile_term_en_hint)) },
+                        singleLine = true,
+                        modifier = Modifier.padding(top = GlSpacing.sm),
+                    )
+                    OutlinedTextField(
+                        value = termAr,
+                        onValueChange = { termAr = it },
+                        label = { Text(stringResource(R.string.game_profile_term_ar_hint)) },
+                        singleLine = true,
+                        modifier = Modifier.padding(top = GlSpacing.sm),
+                    )
+                    TextButton(
+                        onClick = {
+                            onAddProfileTerm(profile.id, termEn, termAr)
+                            termEn = ""
+                            termAr = ""
+                        },
+                        enabled = termEn.isNotBlank() && termAr.isNotBlank(),
+                    ) {
+                        Text(stringResource(R.string.game_profile_add_term))
+                    }
+                }
+              }
+            }
+            if (settings.activeGameProfileId != null) {
+                TextButton(onClick = { onActivateProfile(null) }) {
+                    Text(stringResource(R.string.game_profile_deactivate))
+                }
+            }
+            var newProfileName by remember { mutableStateOf("") }
+            OutlinedTextField(
+                value = newProfileName,
+                onValueChange = { newProfileName = it },
+                label = { Text(stringResource(R.string.game_profile_name_hint)) },
+                singleLine = true,
+                modifier = Modifier.padding(top = GlSpacing.md),
+            )
+            TextButton(
+                onClick = {
+                    onCreateProfile(newProfileName)
+                    newProfileName = ""
+                },
+                enabled = newProfileName.isNotBlank(),
+            ) {
+                Text(stringResource(R.string.game_profile_create))
             }
         }
 

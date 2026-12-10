@@ -103,7 +103,20 @@ data class AppSettings(
      * DataStore; no database schema change.
      */
     val userGlossaryTerms: List<UserGlossaryTerm> = emptyList(),
+    /** Per-game profiles (region, glossary, names, dialect, engine); see [GameProfile]. */
+    val gameProfiles: List<GameProfile> = emptyList(),
+    /** The profile in use, remembered across restarts; null = global settings only. */
+    val activeGameProfileId: String? = null,
+    /**
+     * Character names of the active profile, filled in by [withActiveProfile]
+     * for request building. Never persisted directly.
+     */
+    val profileCharacterNames: List<String> = emptyList(),
 ) {
+    /** The active profile, or null when none is selected (or it was deleted). */
+    val activeGameProfile: GameProfile?
+        get() = gameProfiles.firstOrNull { it.id == activeGameProfileId }
+
     /** The effective OCR band for the current preset. */
     val effectiveRegion: TextRegionFractions
         get() = SettingsConstraints.resolveRegion(
@@ -140,6 +153,12 @@ interface SettingsRepository {
     suspend fun setShowOriginalText(show: Boolean)
     suspend fun setArabicTranslationMode(mode: ArabicTranslationMode)
     suspend fun setUserGlossaryTerms(terms: List<UserGlossaryTerm>)
+
+    /** Replaces the whole profile list (add/edit/delete go through here). */
+    suspend fun setGameProfiles(profiles: List<GameProfile>) {}
+
+    /** Selects the active profile (remembered), or null for global settings only. */
+    suspend fun setActiveGameProfileId(id: String?) {}
 
     suspend fun setCaptureIntervalMs(intervalMs: Long)
     suspend fun setRestrictToTextRegion(restrict: Boolean)

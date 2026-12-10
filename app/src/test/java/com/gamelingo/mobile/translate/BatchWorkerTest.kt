@@ -109,7 +109,7 @@ class BatchWorkerTest {
         repeat(20) { advanceTimeBy(6_000L); runCurrent() }
         assertTrue("bounded: ${batches.size}", batches.size <= 6)
         assertEquals(2, w.currentStatus().lostLines)
-        assertEquals(setOf("a" to "retries", "b" to "retries"), lost.toSet())
+        assertEquals(setOf("a" to "rate_limited", "b" to "rate_limited"), lost.toSet())
         w.stop()
     }
 

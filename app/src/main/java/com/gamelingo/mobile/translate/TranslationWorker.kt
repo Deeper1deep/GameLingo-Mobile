@@ -437,7 +437,7 @@ class TranslationWorker(
         val keep = ArrayList<QueuedRequest>()
         for (line in lines) {
             if (!countAttempt) keep.add(line)
-            else if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RETRIES)
+            else if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RATE_LIMITED)
             else keep.add(line.copy(attempts = line.attempts + 1))
         }
         if (keep.isEmpty()) return
@@ -853,7 +853,7 @@ class TranslationWorker(
         val keep = ArrayList<QueuedRequest>()
         for (line in lines) {
             if (!countAttempt) keep.add(line)
-            else if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RETRIES) else keep.add(line.copy(attempts = line.attempts + 1))
+            else if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RATE_LIMITED) else keep.add(line.copy(attempts = line.attempts + 1))
         }
         synchronized(queueLock) { keep.asReversed().forEach { queue.addFirst(it) } }
         wakeup.trySend(Unit)
@@ -1081,6 +1081,7 @@ class TranslationWorker(
         const val REASON_EXPIRED = "expired"
         const val REASON_FAILED = "failed"
         const val REASON_RETRIES = "retries"
+        const val REASON_RATE_LIMITED = "rate_limited"
         const val REASON_STOPPED = "stopped"
         const val MAX_LINE_ATTEMPTS = 6
         const val WAIT_SLICE_MS = 1_000L

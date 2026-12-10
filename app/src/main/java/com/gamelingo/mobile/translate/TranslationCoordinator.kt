@@ -11,6 +11,8 @@ import com.gamelingo.mobile.data.local.TranslationHistoryDao
 import com.gamelingo.mobile.data.local.TranslationHistoryEntity
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.SettingsRepository
+import com.gamelingo.mobile.data.settings.mergeCharacterNames
+import com.gamelingo.mobile.data.settings.withActiveProfile
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -275,9 +277,12 @@ class TranslationCoordinator @Inject constructor(
         // The subtitle may have left the screen while the request waited in
         // the queue: translating a gone line only burns tokens and battery.
         if (isStale(generation) || (!includeOffscreen && !TranslationSessionBus.isSubtitleActive(request.subtitleId))) {
+            recordLostLine(
+                com.gamelingo.mobile.core.diagnostics.LostLineReason.SUPERSEDED, queued,
+            )
             return ProcessorOutcome("skipped-stale", false)
         }
-        val settings = settingsRepository.settings.first()
+        val settings = settingsRepository.settings.first().withActiveProfile()
         val arabicMode = settings.arabicTranslationMode
         // A different Arabic style is a different conversation setup: the old
         // lines were translated under the other style and must not steer this one.
@@ -325,7 +330,10 @@ class TranslationCoordinator @Inject constructor(
                 contextPairs = contextPairsOf(contextEntries),
                 // Only names a line explicitly labels ("Niko: ...") in the
                 // context being sent or the line itself; never guessed.
-                characterNames = SpeakerNameExtractor.forRequest(contextLines, request.text),
+                characterNames = mergeCharacterNames(
+                    settings.profileCharacterNames,
+                    SpeakerNameExtractor.forRequest(contextLines, request.text),
+                ),
                 // Feed the terminology layer: prompt-capable engines
                 // (Gemini) render the established gaming terms into
                 // the prompt instead of guessing them. Mode-aware:
@@ -368,6 +376,10 @@ class TranslationCoordinator @Inject constructor(
                                 totalMillis = (System.currentTimeMillis() - request.capturedAtMillis)
                                     .coerceAtLeast(0L),
                             ),
+                        )
+                        rememberLostReason(
+                            queued,
+                            com.gamelingo.mobile.core.diagnostics.LostLineReason.QUALITY_REJECTED,
                         )
                         throw RejectedOutputException()
                     }
@@ -453,6 +465,10 @@ class TranslationCoordinator @Inject constructor(
         } catch (timeout: TimeoutCancellationException) {
             // The provider hit the user's timeout: a visible failure. The
             // worker classifies the state; checked before CancellationException.
+            rememberLostReason(
+                queued,
+                com.gamelingo.mobile.core.diagnostics.LostLineReason.ENGINE_ERROR,
+            )
             if (!isStale(generation)) TranslationSessionBus.onTranslationFailed(
                 request.text, request.subtitleId, generation,
             )
@@ -467,6 +483,12 @@ class TranslationCoordinator @Inject constructor(
                 is OnlineNotConfiguredException ->
                     TranslationSessionBus.onNotice(SessionNotice.ONLINE_NOT_CONFIGURED)
                 else -> Unit
+            }
+            // Remember the specific reason; applied only if finally lost
+            // (a quota line parks and may still succeed). Quality was
+            // already remembered at its throw point.
+            if (error !is RejectedOutputException) {
+                rememberLostReason(queued, lostReasonFor(error))
             }
             if (!isStale(generation)) TranslationSessionBus.onTranslationFailed(
                 request.text, request.subtitleId, generation,
@@ -499,7 +521,7 @@ class TranslationCoordinator @Inject constructor(
      * A late translation is saved to the history even when the line has left the screen.
      */
     private suspend fun processBatch(batch: List<QueuedRequest>): BatchResult {
-        val settings = settingsRepository.settings.first()
+        val settings = settingsRepository.settings.first().withActiveProfile()
         val arabicMode = settings.arabicTranslationMode
         if (lastContextMode != null && lastContextMode != arabicMode) contextMemory.clear()
         lastContextMode = arabicMode
@@ -514,7 +536,12 @@ class TranslationCoordinator @Inject constructor(
             } else {
                 TranslationSessionBus.currentGeneration()
             }
-            if (isStale(generation)) continue
+            if (isStale(generation)) {
+                recordLostLine(
+                    com.gamelingo.mobile.core.diagnostics.LostLineReason.SUPERSEDED, queued,
+                )
+                continue
+            }
             val contextEntries = contextMemory.selectEntries(request.text, settings.contextLines, MAX_CONTEXT_CHARS, sourceOf(request.subtitleId))
             val contextLines = contextEntries.map { it.original }
             val cacheContext = cacheContextFor(settings, arabicMode, plannedEngine, contextLines)
@@ -601,7 +628,10 @@ class TranslationCoordinator @Inject constructor(
                 text = item.request.text,
                 contextLines = item.contextLines,
                 contextPairs = item.contextPairs,
-                characterNames = SpeakerNameExtractor.forRequest(item.contextLines, item.request.text),
+                characterNames = mergeCharacterNames(
+                    settings.profileCharacterNames,
+                    SpeakerNameExtractor.forRequest(item.contextLines, item.request.text),
+                ),
                 glossary = mergedGlossary(item.request.text, arabicMode, settings),
                 arabicMode = arabicMode,
                 understandingHints = understandingHolder.get().promptHints(item.request.text, arabicMode),
@@ -617,7 +647,13 @@ class TranslationCoordinator @Inject constructor(
                 hybridEngine.noteOnlineTimeout()
                 return fallbackLocal(timeout)
             }
-            pending.forEach { failVisibly(it) }
+            pending.forEach {
+                failVisibly(it)
+                rememberLostReason(
+                    it.queued,
+                    com.gamelingo.mobile.core.diagnostics.LostLineReason.ENGINE_ERROR,
+                )
+            }
             return BatchResult(lastOutcome, emptyList(), pending.map { it.queued }, timeout)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -636,7 +672,10 @@ class TranslationCoordinator @Inject constructor(
                 // forced local, so Gemini is not re-asked immediately.
                 settings.aiMode == AiMode.AUTO -> return fallbackLocal(error)
                 else -> {
-                    pending.forEach { failVisibly(it) }
+                    pending.forEach {
+                        failVisibly(it)
+                        rememberLostReason(it.queued, lostReasonFor(error))
+                    }
                     if (error is OnlineNotConfiguredException) {
                         TranslationSessionBus.onNotice(SessionNotice.ONLINE_NOT_CONFIGURED)
                     }
@@ -721,7 +760,60 @@ class TranslationCoordinator @Inject constructor(
      * A captured line that ended without a translation keeps its ORIGINAL in the history, with the
      * reason as status. Runs outside the session scope so a session stop cannot cancel the save.
      */
+    /**
+     * Most specific failure reason seen for a line that may still be
+     * retried (quota parking, batch fallback). Recording it in the ledger
+     * at throw time would pre-decide a line that later succeeds; instead
+     * it is applied only if the line is finally lost in [keepOriginal].
+     * Bounded; keyed by appearance.
+     */
+    private val pendingLostReasons =
+        java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<Long, com.gamelingo.mobile.core.diagnostics.LostLineReason>() {
+                override fun removeEldestEntry(
+                    eldest: MutableMap.MutableEntry<Long, com.gamelingo.mobile.core.diagnostics.LostLineReason>,
+                ): Boolean = size > 256
+            },
+        )
+
+    private fun rememberLostReason(
+        queued: QueuedRequest,
+        reason: com.gamelingo.mobile.core.diagnostics.LostLineReason,
+    ) {
+        if (queued.subtitleId != TranslationSessionBus.NO_ID) {
+            pendingLostReasons[queued.subtitleId * 1_000_003L + queued.capturedAtMillis] = reason
+        }
+    }
+
+    private fun recordLostLine(
+        reason: com.gamelingo.mobile.core.diagnostics.LostLineReason,
+        queued: QueuedRequest,
+    ) {
+        com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
+            reason = reason,
+            subtitleId = queued.subtitleId,
+            capturedAtMillis = queued.capturedAtMillis,
+            enqueuedAtMillis = queued.enqueuedAtMillis,
+            sourceChars = queued.text.length,
+        )
+    }
+
     private fun keepOriginal(queued: QueuedRequest, reason: String) {
+        // Every worker-lost line lands here with its reason: the single
+        // recording point for queue/overflow/expiry/stop losses. A more
+        // specific reason remembered at throw time (quality, quota,
+        // offline) wins over the worker's generic "failed".
+        val specific = pendingLostReasons.remove(
+            queued.subtitleId * 1_000_003L + queued.capturedAtMillis,
+        )
+        com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
+            reason = specific
+                ?: com.gamelingo.mobile.core.diagnostics.LostLineReason.fromWorkerReason(reason),
+            subtitleId = queued.subtitleId,
+            capturedAtMillis = queued.capturedAtMillis,
+            enqueuedAtMillis = queued.enqueuedAtMillis,
+            sourceChars = queued.text.length,
+        )
         historyScope.launch {
             runCatching {
                 historyRecorder.recordUntranslated(
@@ -744,7 +836,7 @@ class TranslationCoordinator @Inject constructor(
      * provider only for such lines.
      */
     private suspend fun goesOnline(queued: QueuedRequest): Boolean {
-        val settings = settingsRepository.settings.first()
+        val settings = settingsRepository.settings.first().withActiveProfile()
         if (!hybridEngine.willUseOnline(settings)) return false
         if (!settings.cacheEnabled) return true
         val cleaned = com.gamelingo.mobile.core.text.OcrPreprocessor.clean(queued.text).text
@@ -834,7 +926,7 @@ class TranslationCoordinator @Inject constructor(
         requestMode = mode,
         // A fresh settings read is cheap (DataStore caches its state) and
         // needs no extra observer.
-        currentMode = settingsRepository.settings.first().arabicTranslationMode,
+        currentMode = settingsRepository.settings.first().withActiveProfile().arabicTranslationMode,
     )
 
     /** Installed version of the model backing [plannedEngine], or 0 for engines without one. */
@@ -863,7 +955,7 @@ class TranslationCoordinator @Inject constructor(
         subtitleId: Long = TranslationSessionBus.NO_ID,
         generation: Long = TranslationSessionBus.NO_ID,
     ) {
-        TranslationSessionBus.onTranslated(
+        val shown = TranslationSessionBus.onTranslated(
             original = original,
             translated = result.translatedText,
             engineId = result.engineId,
@@ -872,6 +964,19 @@ class TranslationCoordinator @Inject constructor(
             subtitleId = subtitleId,
             generation = generation,
         )
+        // Diagnostics: a translation that never reached the screen counts
+        // as superseded, so the lost-line rate matches what the user saw.
+        if (shown) {
+            com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics
+                .recordShown(subtitleId, capturedAtMillis)
+        } else {
+            com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
+                reason = com.gamelingo.mobile.core.diagnostics.LostLineReason.SUPERSEDED,
+                subtitleId = subtitleId,
+                capturedAtMillis = capturedAtMillis,
+                sourceChars = original.length,
+            )
+        }
         // History is best-effort: a Room failure must never crash the app or
         // swallow a translation the user is waiting for.
         runCatching {
@@ -954,6 +1059,22 @@ class TranslationCoordinator @Inject constructor(
          * mid-flight drops the old-mode result here instead of showing it
          * over the new mode.
          */
+        /** Diagnostics reason for an engine failure; unit-tested. */
+        internal fun lostReasonFor(
+            error: Exception,
+        ): com.gamelingo.mobile.core.diagnostics.LostLineReason = when {
+            error is QuotaExceededException ->
+                com.gamelingo.mobile.core.diagnostics.LostLineReason.QUOTA
+            error is OnlineNotConfiguredException ->
+                com.gamelingo.mobile.core.diagnostics.LostLineReason.OFFLINE_NO_LOCAL
+            error is java.io.IOException &&
+                error.message?.contains("no network", ignoreCase = true) == true ->
+                com.gamelingo.mobile.core.diagnostics.LostLineReason.OFFLINE_NO_LOCAL
+            error is RejectedOutputException ->
+                com.gamelingo.mobile.core.diagnostics.LostLineReason.QUALITY_REJECTED
+            else -> com.gamelingo.mobile.core.diagnostics.LostLineReason.ENGINE_ERROR
+        }
+
         internal fun isPublishable(
             sessionRunning: Boolean,
             capturedGeneration: Long,
