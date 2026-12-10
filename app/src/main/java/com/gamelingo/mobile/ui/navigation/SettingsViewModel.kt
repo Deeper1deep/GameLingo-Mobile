@@ -114,6 +114,74 @@ class SettingsViewModel @Inject constructor(
         )
     }
 
+    // ---- Per-game profiles ----
+
+    /**
+     * Creates a profile pinning the CURRENT global setup (region, dialect,
+     * engine) so the user can then diverge it per game, and activates it.
+     */
+    fun createGameProfile(name: String) = viewModelScope.launch {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@launch
+        val current = repository.settings.first()
+        val profile = com.gamelingo.mobile.data.settings.GameProfile(
+            id = "profile-${System.currentTimeMillis()}",
+            name = trimmed,
+            regionPreset = current.regionPreset.name,
+            regionTopFraction = current.regionTopFraction,
+            regionBottomFraction = current.regionBottomFraction,
+            customRegionEnabled = current.customRegionEnabled,
+            linkedRegionEncoded = current.linkedRegion?.encode(),
+            arabicMode = current.arabicTranslationMode.name,
+            aiMode = current.aiMode.name,
+        )
+        repository.setGameProfiles(current.gameProfiles + profile)
+        repository.setActiveGameProfileId(profile.id)
+    }
+
+    /** Manual switching; the choice is persisted (last used profile is remembered). */
+    fun setActiveGameProfile(id: String?) = viewModelScope.launch {
+        repository.setActiveGameProfileId(id)
+    }
+
+    fun deleteGameProfile(id: String) = viewModelScope.launch {
+        val current = repository.settings.first()
+        repository.setGameProfiles(current.gameProfiles.filterNot { it.id == id })
+    }
+
+    fun setGameProfileCharacterNames(id: String, namesCsv: String) = viewModelScope.launch {
+        val names = namesCsv.split(',', '،')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+        updateGameProfile(id) { it.copy(characterNames = names) }
+    }
+
+    /** Adds a glossary term to one profile; it wins over global terms for that game. */
+    fun addGameProfileTerm(id: String, en: String, ar: String) = viewModelScope.launch {
+        val source = en.trim()
+        val rendering = ar.trim()
+        if (source.isEmpty() || rendering.isEmpty()) return@launch
+        updateGameProfile(id) { profile ->
+            profile.copy(
+                glossaryTerms = profile.glossaryTerms
+                    .filterNot { it.en.equals(source, ignoreCase = true) } +
+                    com.gamelingo.mobile.data.settings.UserGlossaryTerm(source, rendering),
+            )
+        }
+    }
+
+    private suspend fun updateGameProfile(
+        id: String,
+        transform: (com.gamelingo.mobile.data.settings.GameProfile) ->
+            com.gamelingo.mobile.data.settings.GameProfile,
+    ) {
+        val current = repository.settings.first()
+        repository.setGameProfiles(
+            current.gameProfiles.map { if (it.id == id) transform(it) else it },
+        )
+    }
+
     fun removeUserGlossaryTerm(en: String) = viewModelScope.launch {
         val current = repository.settings.first().userGlossaryTerms
             .filterNot { it.en.equals(en, ignoreCase = true) }
