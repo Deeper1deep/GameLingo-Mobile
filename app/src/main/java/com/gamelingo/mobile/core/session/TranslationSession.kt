@@ -214,6 +214,14 @@ object TranslationSessionBus {
     val ocrLines: SharedFlow<OcrLine> = _ocrLines.asSharedFlow()
 
     /**
+     * How many collectors are currently subscribed to [ocrLines]. The flow
+     * does not replay, so a line emitted before the translation pipeline
+     * subscribes would be lost; this lets startup (and tests) wait for the
+     * collector instead of sleeping a fixed delay.
+     */
+    val ocrLineCollectors: StateFlow<Int> = _ocrLines.subscriptionCount
+
+    /**
      * Monotonic session generation: bumped on every start AND stop. A
      * translation captured in generation N that finishes after the session
      * moved on compares its generation and drops the result instead of

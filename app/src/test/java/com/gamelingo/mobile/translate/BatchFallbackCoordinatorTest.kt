@@ -142,7 +142,7 @@ class BatchFallbackCoordinatorTest {
         assertTrue(
             "coordinator never became ready",
             waitUntil {
-                TranslationSessionBus.ocrLines.subscriptionCount.value > 0 &&
+                TranslationSessionBus.ocrLineCollectors.value > 0 &&
                     TranslationSessionBus.engineWarmup.value == EngineWarmupState.READY
             },
         )
