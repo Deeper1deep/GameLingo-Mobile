@@ -16,6 +16,20 @@ class FakeSettingsRepository(
     private val state = MutableStateFlow(initial)
     override val settings: Flow<AppSettings> = state
 
+    override suspend fun setGameProfiles(
+        profiles: List<com.gamelingo.mobile.data.settings.GameProfile>,
+    ) {
+        val active = state.value.activeGameProfileId
+        state.value = state.value.copy(
+            gameProfiles = profiles,
+            activeGameProfileId = active?.takeIf { id -> profiles.any { it.id == id } },
+        )
+    }
+
+    override suspend fun setActiveGameProfileId(id: String?) {
+        state.value = state.value.copy(activeGameProfileId = id)
+    }
+
     override suspend fun setShowOriginalText(show: Boolean) {
         state.value = state.value.copy(showOriginalText = show)
     }
