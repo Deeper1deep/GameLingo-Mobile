@@ -144,7 +144,7 @@ object PipelineTrace {
                 )
             }
             .sortedByDescending { engine ->
-                all.lastIndexOfFirst { it.engineId.substringBefore('+') == engine.engineId }
+                all.indexOfLast { it.engineId.substringBefore('+') == engine.engineId }
             }
     }
 
