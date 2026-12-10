@@ -26,6 +26,7 @@ package com.gamelingo.mobile.core.text
 class Deduplicator(
     private val similarityThreshold: Float = TextStabilityTracker.DEFAULT_SIMILARITY_THRESHOLD,
     private val expiryMs: Long = DEFAULT_EXPIRY_MS,
+    private val exactDuplicateWindowMs: Long = EXACT_DUPLICATE_WINDOW_MS,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private var lastDeliveredKey: String? = null
@@ -47,7 +48,24 @@ class Deduplicator(
         // A sentence identical to the last delivery is only a duplicate while
         // it is recent; past the expiry it is a genuine repeat and must
         // translate again instead of being blocked forever.
-        if (previous == null || now - lastDeliveredAt >= expiryMs) {
+        if (previous == null) {
+            return deliver(key, now)
+        }
+        if (now - lastDeliveredAt >= expiryMs) {
+            // Exact repeat of a line delivered earlier in this scene, with
+            // other lines in between, inside the exact-duplicate window:
+            // device log showed the identical line twice in one minute
+            // (31-59s apart, past the 30s expiry). That is the same
+            // on-screen text re-read, not a genuine repeat. A repeat of
+            // the LAST line after expiry, or anything past the window,
+            // is genuine (scene change / retry) and delivers.
+            val exactRepeat = key != previous && deliveredHistory.any { (seen, at) ->
+                seen == key && now - at < exactDuplicateWindowMs
+            }
+            if (exactRepeat) {
+                pendingKey = null
+                return false
+            }
             return deliver(key, now)
         }
         if (key == previous) {
@@ -135,7 +153,15 @@ class Deduplicator(
         const val DEFAULT_EXPIRY_MS = 30_000L
 
         /** Window for fuzzy near-duplicate suppression across interleaved lines. */
-        const val NEAR_DUPLICATE_WINDOW_MS = 20_000L
+        const val NEAR_DUPLICATE_WINDOW_MS = 60_000L
+
+        /**
+         * Window in which an EXACT repeat (with other lines delivered in
+         * between) is still the same on-screen text, even past
+         * [DEFAULT_EXPIRY_MS]. Longer than a subtitle's lifetime, shorter
+         * than a scene change, so genuine later repeats still deliver.
+         */
+        const val EXACT_DUPLICATE_WINDOW_MS = 90_000L
 
         /**
          * Deliberately high: genuine fast dialogue lines differ far more
@@ -143,7 +169,7 @@ class Deduplicator(
          * typewriter growth bypass it regardless of similarity.
          */
         const val NEAR_DUPLICATE_THRESHOLD = 0.85f
-        private const val HISTORY_SIZE = 12
+        private const val HISTORY_SIZE = 24
     }
 }
 
