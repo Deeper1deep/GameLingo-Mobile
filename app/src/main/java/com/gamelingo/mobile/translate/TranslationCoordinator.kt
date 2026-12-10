@@ -66,10 +66,27 @@ class TranslationCoordinator @Inject constructor(
     /** Last user timeout seen, so the worker watchdog can size its deadline. */
     @Volatile private var lastKnownTimeoutMs: Long = 0L
 
-    /** Test support: end this coordinator's collectors so it cannot keep consuming the shared bus. */
+    /**
+     * Test support: end this coordinator's collectors so it cannot keep
+     * consuming the shared bus, WAITING for them to actually finish.
+     * A fire-and-forget cancel let a dying collector keep the shared
+     * ocrLineCollectors count above zero, so the next test's
+     * "collector subscribed" wait could pass on this stale collector
+     * and its lines were emitted before the new collector subscribed.
+     * The history scope is joined too: its saves must not leak into
+     * the next test either.
+     */
     internal fun shutdownForTest() {
-        kotlinx.coroutines.runBlocking { worker?.stop() }
-        scope.cancel()
+        val jobs = listOfNotNull(
+            scope.coroutineContext[Job],
+            historyScope.coroutineContext[Job],
+            warmupJob,
+        )
+        kotlinx.coroutines.runBlocking {
+            worker?.stop()
+            jobs.forEach { it.cancel() }
+            jobs.forEach { it.join() }
+        }
     }
     private fun sourceOf(subtitleId: Long): com.gamelingo.mobile.core.context.ContextMemory.Source = when {
         subtitleId == 0L -> com.gamelingo.mobile.core.context.ContextMemory.Source.UNKNOWN

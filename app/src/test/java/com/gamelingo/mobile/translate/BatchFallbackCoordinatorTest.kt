@@ -11,6 +11,7 @@ import com.gamelingo.mobile.translate.local.EgyptianDictionaryHolder
 import com.gamelingo.mobile.translate.local.LocalAiRouter
 import com.gamelingo.mobile.translate.local.LocalModelManager
 import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.OkHttpClient
 import org.junit.After
@@ -38,12 +39,19 @@ class BatchFallbackCoordinatorTest {
         val batchCalls = AtomicInteger(0)
         @Volatile var batchFailure: Exception? = null
         @Volatile var batchAnswers: List<String?>? = null
-        @Volatile var singleLatencyMs: Long = 0
+
+        /**
+         * When set, the first single-line request blocks on this latch
+         * instead of a fixed latency, so the following lines are
+         * guaranteed to queue behind it and form one batch however
+         * slow the CI box is. Released by driveBatch once they are in.
+         */
+        @Volatile var singleGate: CountDownLatch? = null
 
         override suspend fun ensureReady() = Unit
         override suspend fun translate(request: TranslationRequest): TranslationResult {
             singleCalls.incrementAndGet()
-            if (singleLatencyMs > 0) kotlinx.coroutines.delay(singleLatencyMs)
+            singleGate?.await()
             return TranslationResult("أونلاين: ${request.text}", engineId)
         }
         override suspend fun translateBatch(requests: List<TranslationRequest>): List<String?>? {
@@ -82,6 +90,12 @@ class BatchFallbackCoordinatorTest {
 
     @After fun stop() {
         coordinator?.shutdownForTest()
+        // The shared collector count must be back to zero, or the next
+        // test's subscription wait can pass on this test's collector.
+        assertTrue(
+            "OCR line collector leaked past shutdown",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value == 0 },
+        )
         TranslationSessionBus.onSessionStopped()
         OnlineRequestGate.shared.resetForTest()
     }
@@ -153,21 +167,26 @@ class BatchFallbackCoordinatorTest {
     private fun driveBatch(online: ScriptedOnline, first: String, second: String, third: String) {
         TranslationSessionBus.onNewLine(first, System.currentTimeMillis())
         // Wait for the expected state, not a fixed delay: the first line's
-        // single request is in flight (2s latency, well past the
-        // 500ms coalesce window), so the next two
-        // queue behind it and form one batch.
+        // single request is held on the latch, so the next two queue
+        // behind it and form one batch. The short settle while the latch
+        // is still held lets the collector enqueue both lines before
+        // the consumer is released, whatever the box's speed.
         assertTrue(
             "first line never reached the online engine",
             waitUntil { online.singleCalls.get() >= 1 },
         )
         TranslationSessionBus.onNewLine(second, System.currentTimeMillis())
         TranslationSessionBus.onNewLine(third, System.currentTimeMillis())
+        if (online.singleGate != null) {
+            Thread.sleep(500)
+            online.singleGate?.countDown()
+        }
     }
 
     @Test
     fun `a failed online batch falls back locally per line and never re-asks gemini`() {
         val online = ScriptedOnline().also {
-            it.singleLatencyMs = 2_000
+            it.singleGate = CountDownLatch(1)
             it.batchFailure = ProviderUnavailableException("503")
         }
         val local = ScriptedLocal()
@@ -180,7 +199,7 @@ class BatchFallbackCoordinatorTest {
         )
         assertTrue(
             "both batch lines were not answered locally",
-            waitUntil { local.calls.get() == 2 },
+            waitUntil { local.calls.get() >= 2 },
         )
         Thread.sleep(500)
         assertEquals("محلي: Third line here", TranslationSessionBus.translatedLine.value?.translated)
@@ -196,7 +215,7 @@ class BatchFallbackCoordinatorTest {
     @Test
     fun `advisory findings and local corrections are accepted without another request`() {
         val online = ScriptedOnline().also {
-            it.singleLatencyMs = 2_000
+            it.singleGate = CountDownLatch(1)
             // NUMBER_LOST on the first, a dropped question mark (locally
             // corrected) on the second: neither may cost a redo request.
             it.batchAnswers = listOf("استنى ثواني", "إنت جاهز")

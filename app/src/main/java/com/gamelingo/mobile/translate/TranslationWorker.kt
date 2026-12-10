@@ -188,6 +188,15 @@ class TranslationWorker(
     @Volatile
     private var parkJob: Job? = null
 
+    /**
+     * When the current parked lines' provider wait actually ends. The
+     * gate cooldown alone cannot say this: a retry-after hint or the
+     * local budget can park lines longer than the cooldown, and using
+     * cooldown==0 as "wait over" would unpark them immediately.
+     */
+    @Volatile
+    private var parkUntilMs: Long = 0L
+
     /** Accumulated forced-wait time (cooldown/budget); see [QueuedRequest.forcedWaitBaseMs]. */
     @Volatile
     private var forcedWaitTotalMs: Long = 0L
@@ -426,6 +435,7 @@ class TranslationWorker(
             else keep.add(line.copy(attempts = line.attempts + 1))
         }
         if (keep.isEmpty()) return
+        parkUntilMs = now() + waitMs.coerceAtLeast(0L)
         synchronized(queueLock) { parked.addAll(keep) }
         lastProgressAtMillis = now()
         scheduleUnpark(waitMs)
@@ -560,24 +570,27 @@ class TranslationWorker(
                     if (status.state == RequestState.RATE_LIMITED) {
                         updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L)
                     }
+                    // Parked lines are older than this one. If their
+                    // provider wait has ended, return them to the front
+                    // BEFORE the coalesce delay and batch formation;
+                    // otherwise this consumer sends the newer lines first
+                    // and the parked line trails as a single request after
+                    // the unpark slack, reversing their order. The wait
+                    // that counts is the park deadline itself, not the
+                    // gate cooldown (a retry-after or local-budget park
+                    // can outlast a zero cooldown).
+                    val hasParked = synchronized(queueLock) { parked.isNotEmpty() }
+                    if (online && hasParked && now() >= parkUntilMs - RESUME_SLACK_MS) {
+                        synchronized(queueLock) { queue.addFirst(request) }
+                        unpark()
+                        continue
+                    }
                     // Close to the request budget: gather waiting lines for a
                     // moment so one request carries more of them. Short: a
                     // subtitle cannot wait seconds for batching efficiency.
                     if (online && recentOnlineRequests() >= softRequestsPerMinute) {
                         delay(coalesceWindowMs)
                         lastProgressAtMillis = now()
-                    }
-                    // Parked lines are older than this one. If their
-                    // provider wait has ended, return them to the front
-                    // BEFORE forming a batch; otherwise this consumer,
-                    // which woke at cooldown end, sends the newer lines
-                    // first and the parked line trails as a single request
-                    // after the unpark slack.
-                    val hasParked = synchronized(queueLock) { parked.isNotEmpty() }
-                    if (online && hasParked && cooldownRemainingMs() == 0L) {
-                        synchronized(queueLock) { queue.addFirst(request) }
-                        unpark()
-                        continue
                     }
                     val batch = takeBatch(request)
                     if (batch.size >= 2) {
@@ -842,7 +855,7 @@ class TranslationWorker(
         val candidate = resumeCandidate ?: return
         resumeCandidate = null
         // The wait is over: the state no longer reads as "waiting" even if the line is dropped below.
-        updateStatus(RequestState.RATE_LIMITED, activeRequestId = null, cooldownUntilMillis = -1L)
+        updateStatus(RequestState.IDLE, activeRequestId = null, cooldownUntilMillis = -1L)
         if (!running.get()) return
         if (!isRelevant(candidate)) {
             log("resume skipped #${candidate.id}: no longer on screen or session changed")

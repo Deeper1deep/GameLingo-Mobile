@@ -123,7 +123,7 @@ android {
     // Unit tests on constrained CI/dev boxes: cap the forked test JVM so the
     // Robolectric suites cannot starve the Gradle/Kotlin daemons.
     tasks.withType<Test>().configureEach {
-        maxHeapSize = "768m"
+        maxHeapSize = "1g"
     }
 
     testOptions {

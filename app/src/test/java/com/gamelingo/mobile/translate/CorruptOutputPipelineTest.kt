@@ -73,6 +73,12 @@ class CorruptOutputPipelineTest {
 
     @After fun stop() {
         coordinator?.shutdownForTest()
+        // The shared collector count must be back to zero, or the next
+        // test's subscription wait can pass on this test's collector.
+        assertTrue(
+            "OCR line collector leaked past shutdown",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value == 0 },
+        )
         TranslationSessionBus.onSessionStopped()
         OnlineRequestGate.shared.resetForTest()
     }

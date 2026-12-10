@@ -24,7 +24,7 @@ class OnlineRequestGate(
     /** Injectable for tests. */
     var now: () -> Long = { System.currentTimeMillis() },
     /** Extra random delay in [0, bound]; tests inject { 0 }. */
-    var jitter: (Long) -> Long = { bound -> if (bound <= 0L) 0L else (0L..bound).random() },
+    var jitter: (Long) -> Long = DEFAULT_JITTER,
     /**
      * Admission budget: real network attempts allowed per rolling minute, for EVERY caller (batch,
      * single line, redo, retry, connection test). Provisional and conservative, not a verified quota.
@@ -120,13 +120,21 @@ class OnlineRequestGate(
         }
     }
 
-    /** Test support: forget cooldown, backoff, peak and request-start history. */
+    /**
+     * Test support: forget cooldown, backoff, peak and request-start
+     * history, and restore the default jitter. Classes that need
+     * deterministic backoff set jitter = { 0 } in @Before AFTER this
+     * reset, so restoring it here cannot break their determinism;
+     * it only stops a zero jitter leaking into other test classes
+     * that share this gate and expect production behaviour.
+     */
     internal fun resetForTest() {
         cooldownUntil.set(0L)
         consecutive.set(0)
         peakInFlight.set(0)
         synchronized(starts) { starts.clear() }
         lastRealProvider = ProviderErrorInfo()
+        jitter = DEFAULT_JITTER
     }
 
     private fun throwIfCoolingDown() {
@@ -175,6 +183,11 @@ class OnlineRequestGate(
         /** Provisional, conservative choice under the assumed free-tier 15 per minute; not verified. */
         const val DEFAULT_MAX_REQUESTS_PER_MINUTE = 12
         private const val JITTER_DIVISOR = 10L
+
+        /** Production jitter: a uniform extra delay in [0, bound]. */
+        val DEFAULT_JITTER: (Long) -> Long = { bound ->
+            if (bound <= 0L) 0L else (0L..bound).random()
+        }
 
         /** The process-wide gate the real engine uses. */
         val shared = OnlineRequestGate()
