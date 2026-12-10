@@ -59,6 +59,20 @@ class DeviceFindingsFixTest {
             "Customer: Make it two and the menu.",
             keep("Customer: Make it two and the menu."),
         )
+        // Clean controls from the device log must not regress.
+        assertEquals(
+            "Jason: Lucia, is that really you?",
+            keep("Jason: Lucia, is that really you?"),
+        )
+        assertEquals(
+            "Lucia: Could I have another ice water, please?",
+            keep("Lucia: Could I have another ice water, please?"),
+        )
+        // Stage directions do not derail the line.
+        assertEquals(
+            "Customer: Bro, I'm telling you, this place is the shit.",
+            keep("[bell jingles] Customer: Bro, I'm telling you, this place is the shit."),
+        )
     }
 
     // ---- C: fuzzy near-duplicate suppression ----
@@ -97,15 +111,15 @@ class DeviceFindingsFixTest {
     // ---- B: terminology + speaker labels ----
 
     @Test
-    fun `role speaker labels get the established arabic role word`() {
+    fun `role speaker labels are kept exactly as printed, one consistent policy`() {
         val customer = TranslationRequest(text = "Customer: Make it two and the menu.")
         assertEquals(
-            "العميل: خليهم اتنين وهات المنيو.",
+            "Customer: خليهم اتنين وهات المنيو.",
             LocalTerminologyEnforcer.enforce(customer, "العملاء: خليهم اتنين وهات المنيو."),
         )
         val waitress = TranslationRequest(text = "Waitress: Another one?")
         assertEquals(
-            "النادلة: واحد تاني؟",
+            "Waitress: واحد تاني؟",
             LocalTerminologyEnforcer.enforce(waitress, "نادلة: واحد تاني؟"),
         )
     }

@@ -54,12 +54,18 @@ object LocalTerminologyEnforcer {
         if (colon <= 0) return output
         val label = source.substring(0, colon).trim()
         if (label.split(' ').size > 3) return output
-        val arabicLabel = DialogueTextFilter.roleLabelArabic(label)
-            ?: SpeakerNameExtractor.speakerOf(source)?.let { speaker ->
+        // One consistent policy (acceptance pack): role labels are kept
+        // exactly as printed ("Customer:", "Waitress:", "Prison
+        // Recording:") — never two Arabic variants in one session. Person
+        // labels use their pinned glossary rendering when one exists.
+        val arabicLabel = if (DialogueTextFilter.roleLabelArabic(label) != null) {
+            label
+        } else {
+            SpeakerNameExtractor.speakerOf(source)?.let { speaker ->
                 request.glossary.entries
                     .firstOrNull { it.key.equals(speaker, ignoreCase = true) }?.value
-            }
-            ?: return output
+            } ?: return output
+        }
         // Replace whatever label the engine produced (text before its
         // first colon, when that prefix is label-sized), else prepend.
         val outColon = output.indexOfFirst { it == ':' || it == '：' }

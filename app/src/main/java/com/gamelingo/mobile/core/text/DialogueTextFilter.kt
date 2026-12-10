@@ -76,8 +76,14 @@ object DialogueTextFilter {
         ROLE_LABELS[label.trim().lowercase().replace(Regex("\\s+"), " ")]
 
     fun clean(raw: String): Result {
-        val text = raw.replace(Regex("\\s+"), " ").trim()
+        var text = raw.replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty()) return Result.Reject(Kind.FRAGMENT)
+        // Leading stage direction ("[bell jingles] Customer: ...") is not
+        // dialogue; drop it so it cannot derail the line or its label.
+        val stage = Regex("""^\[[^\]]{1,40}\]\s*""").find(text)
+        if (stage != null && text.length > stage.range.last + 1) {
+            text = text.substring(stage.range.last + 1).trim()
+        }
         if (isFragment(text)) return Result.Reject(Kind.FRAGMENT)
 
         stripCreditsPrefix(text)?.let { return Result.Keep(it, strippedPrefix = true) }
@@ -198,6 +204,12 @@ object DialogueTextFilter {
         if (token.any { it.isDigit() } && token.any { it.isLetter() }) return true
         val letters = token.filter { it.isLetter() }
         if (letters.length < 3) return false
+        // Two initial capitals collapsing into lowercase ("POoh", "JOey"):
+        // OCR case flicker on a name, not real casing (acronyms stay all-caps,
+        // Titlecase has exactly one initial capital).
+        if (letters[0].isUpperCase() && letters[1].isUpperCase() && letters[2].isLowerCase()) {
+            return true
+        }
         // Uppercase after a lowercase, or alternating case: not real casing.
         var seenLower = false
         var transitions = 0

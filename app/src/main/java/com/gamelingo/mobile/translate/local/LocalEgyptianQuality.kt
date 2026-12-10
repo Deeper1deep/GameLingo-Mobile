@@ -93,6 +93,17 @@ object EgyptianFewShot {
         FewShotExample("I don't know why we fuck with any place else.", "معرفش ليه نروح أي مكان تاني.", FewShotExample.Category.IDIOM),
         FewShotExample("I'll just go out on my own.", "هطلع لوحدي وخلاص.", FewShotExample.Category.DIALOGUE),
         FewShotExample("Make it two and the menu.", "خليهم اتنين وهات المنيو.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("We'll go shopping.", "هنروح نتسوق.", FewShotExample.Category.DIALOGUE),
+        FewShotExample(
+            "Then we can take the time to make a plan that's not fuckin' stupid.",
+            "وبعدين نقدر ناخد وقتنا ونعمل خطة مش غبية متناكة.",
+            FewShotExample.Category.DIALOGUE,
+        ),
+        FewShotExample(
+            "Yo, I'm here for it, bro, ready. Show it to me, let me see.",
+            "أيوه يا صاحبي، أنا جاي عشان كده وجاهز. ورّيهولي، خلّيني أشوف.",
+            FewShotExample.Category.IDIOM,
+        ),
     )
 
     /** Signals that a line needs the full example set, not the trimmed one. */

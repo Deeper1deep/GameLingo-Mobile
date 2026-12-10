@@ -502,6 +502,30 @@
       "meaning_en": "intensifier swear, keep intensity",
       "ar_msa": "اللعين",
       "ar_egy": "المتناك"
+    },
+    {
+      "en": "i'm here for it",
+      "meaning_en": "I am ready and enthusiastic for this",
+      "ar_msa": "أنا مستعد لذلك",
+      "ar_egy": "أنا جاي عشان كده وجاهز"
+    },
+    {
+      "en": "let me see",
+      "meaning_en": "allow me to look",
+      "ar_msa": "دعني أنظر",
+      "ar_egy": "خلّيني أشوف"
+    },
+    {
+      "en": "show it to me",
+      "meaning_en": "display it for me",
+      "ar_msa": "أظهره لي",
+      "ar_egy": "ورّيهولي"
+    },
+    {
+      "en": "we'll go shopping",
+      "meaning_en": "we will go shopping",
+      "ar_msa": "سنذهب للتسوق",
+      "ar_egy": "هنروح نتسوق"
     }
   ],
   "dialogue_expressions": [
