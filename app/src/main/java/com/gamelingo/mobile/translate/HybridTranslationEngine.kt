@@ -4,6 +4,7 @@ import com.gamelingo.mobile.core.system.NetworkMonitor
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.AppSettings
 import com.gamelingo.mobile.data.settings.SettingsRepository
+import com.gamelingo.mobile.data.settings.withActiveProfile
 import com.gamelingo.mobile.translate.local.LocalAiRouter
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -109,7 +110,7 @@ class HybridTranslationEngine @Inject constructor(
     fun resetLocalEnginesForNewSession() = localChain.resetForNewSession()
 
     override suspend fun ensureReady() {
-        val settings = settingsRepository.settings.first()
+        val settings = settingsRepository.settings.first().withActiveProfile()
         val cloudAllowed =
             settings.cloudTranslationOptIn && settings.onlineApiKey.isNotBlank()
         when (settings.aiMode) {
@@ -137,7 +138,7 @@ class HybridTranslationEngine @Inject constructor(
     }
 
     override suspend fun translate(request: TranslationRequest): TranslationResult {
-        val settings = settingsRepository.settings.first()
+        val settings = settingsRepository.settings.first().withActiveProfile()
         val cloudAllowed =
             settings.cloudTranslationOptIn && settings.onlineApiKey.isNotBlank()
         return when (settings.aiMode) {
@@ -169,7 +170,7 @@ class HybridTranslationEngine @Inject constructor(
      * line by line through the normal path. No retry here: every attempt is a request.
      */
     override suspend fun translateBatch(requests: List<TranslationRequest>): List<String?>? {
-        val settings = settingsRepository.settings.first()
+        val settings = settingsRepository.settings.first().withActiveProfile()
         val cloudAllowed = settings.cloudTranslationOptIn && settings.onlineApiKey.isNotBlank()
         if (settings.aiMode == AiMode.ONLINE && cloudAllowed && !networkOnline()) {
             throw java.io.IOException("no network connection")
@@ -199,7 +200,7 @@ class HybridTranslationEngine @Inject constructor(
      * serves an entry from a different effective configuration.
      */
     suspend fun plannedEngineId(): String {
-        val settings = settingsRepository.settings.first()
+        val settings = settingsRepository.settings.first().withActiveProfile()
         return plannedEngineId(settings)
     }
 
