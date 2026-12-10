@@ -7,6 +7,15 @@ package com.gamelingo.mobile.translate
  * pins that every prompt keeps the same policy clauses, so they cannot drift apart.
  */
 object LocalPrompts {
+
+    /**
+     * Bump when the local prompt shape changes (few-shot examples, context
+     * format, sampling): part of the cache key for local-engine results, so
+     * a prompt upgrade never serves pre-upgrade literal output. v2 = phase-3
+     * Egyptian few-shot + translated context + sampling 0.45.
+     */
+    const val VERSION = 2
+
     /**
      * Dialect mandate: natural spoken Egyptian, preserve profanity intensity,
      * never soften, never invent, keep gaming terms per glossary, no MSA unless

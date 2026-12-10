@@ -1,6 +1,6 @@
 {
-  "version": 4,
-  "notes": "v4: health kit, civilians, military terms; v3: gaming world layers (factions/weapons/military/missions) for the deep-engine brief; v2: layered mode-aware glossaries.",
+  "version": 5,
+  "notes": "v5: Egyptian gaming glossary + character names + idiom overrides (phase-3 local quality; pre-translation hints, Egyptian layer only); v4: health kit, civilians, military terms; v3: gaming world layers; v2: layered mode-aware glossaries.",
   "line_overrides": [
     {
       "en": "holy shit!",
@@ -133,6 +133,38 @@
     {
       "en": "now!",
       "ar": "دلوقتي!"
+    },
+    {
+      "en": "cut it out!",
+      "ar": "بطّل بقى!"
+    },
+    {
+      "en": "piece of cake.",
+      "ar": "سهلة أوي."
+    },
+    {
+      "en": "i'm all ears.",
+      "ar": "سامعك، قول."
+    },
+    {
+      "en": "hold on a second.",
+      "ar": "استنى ثانية واحدة."
+    },
+    {
+      "en": "watch your back.",
+      "ar": "خلّي بالك من ضهرك."
+    },
+    {
+      "en": "i knew it.",
+      "ar": "كنت عارف."
+    },
+    {
+      "en": "level up!",
+      "ar": "مستواك علي!"
+    },
+    {
+      "en": "game over",
+      "ar": "انتهت اللعبة"
     }
   ],
   "terms": [
@@ -888,7 +920,172 @@
       "context": ""
     }
   ],
-  "egyptian_glossary": [],
+  "egyptian_glossary": [
+    {
+      "en": "health",
+      "ar": "الصحة"
+    },
+    {
+      "en": "mana",
+      "ar": "المانا"
+    },
+    {
+      "en": "stamina",
+      "ar": "الطاقة"
+    },
+    {
+      "en": "quest",
+      "ar": "المهمة"
+    },
+    {
+      "en": "boss",
+      "ar": "الزعيم"
+    },
+    {
+      "en": "loot",
+      "ar": "الغنايم"
+    },
+    {
+      "en": "inventory",
+      "ar": "الشنطة"
+    },
+    {
+      "en": "skill",
+      "ar": "المهارة"
+    },
+    {
+      "en": "upgrade",
+      "ar": "الترقية"
+    },
+    {
+      "en": "checkpoint",
+      "ar": "نقطة الحفظ"
+    },
+    {
+      "en": "checkpoint reached",
+      "ar": "وصلت لنقطة الحفظ"
+    },
+    {
+      "en": "respawn",
+      "ar": "يرجع للحياة"
+    },
+    {
+      "en": "cutscene",
+      "ar": "المشهد السينمائي"
+    },
+    {
+      "en": "difficulty",
+      "ar": "مستوى الصعوبة"
+    },
+    {
+      "en": "damage",
+      "ar": "الضرر"
+    },
+    {
+      "en": "shield",
+      "ar": "الدرع"
+    },
+    {
+      "en": "potion",
+      "ar": "الجرعة"
+    },
+    {
+      "en": "map",
+      "ar": "الخريطة"
+    },
+    {
+      "en": "objective",
+      "ar": "الهدف"
+    },
+    {
+      "en": "cooldown",
+      "ar": "وقت الانتظار"
+    },
+    {
+      "en": "stealth",
+      "ar": "التخفي"
+    },
+    {
+      "en": "boss fight",
+      "ar": "قتال الزعيم"
+    },
+    {
+      "en": "hit points",
+      "ar": "نقاط الصحة"
+    },
+    {
+      "en": "level up",
+      "ar": "مستواك علي"
+    },
+    {
+      "en": "save game",
+      "ar": "حفظ اللعبة"
+    },
+    {
+      "en": "load game",
+      "ar": "تحميل اللعبة"
+    },
+    {
+      "en": "game over",
+      "ar": "انتهت اللعبة"
+    },
+    {
+      "en": "ammo",
+      "ar": "الذخيرة"
+    },
+    {
+      "en": "weapon",
+      "ar": "السلاح"
+    },
+    {
+      "en": "armor",
+      "ar": "الدرع"
+    },
+    {
+      "en": "enemy",
+      "ar": "العدو"
+    },
+    {
+      "en": "allies",
+      "ar": "الحلفا"
+    },
+    {
+      "en": "reward",
+      "ar": "المكافأة"
+    },
+    {
+      "en": "experience points",
+      "ar": "نقاط الخبرة"
+    },
+    {
+      "en": "fast travel",
+      "ar": "السفر السريع"
+    },
+    {
+      "en": "open world",
+      "ar": "العالم المفتوح"
+    },
+    {
+      "en": "side quest",
+      "ar": "المهمة الجانبية"
+    },
+    {
+      "en": "main quest",
+      "ar": "المهمة الرئيسية"
+    },
+    {
+      "en": "crafting",
+      "ar": "التصنيع"
+    },
+    {
+      "en": "lockpick",
+      "ar": "فتح الأقفال"
+    },
+    {
+      "en": "sneak",
+      "ar": "يتسلل"
+    }
+  ],
   "gaming_slang": [
     {
       "en": "checkpoint reached",
@@ -923,7 +1120,88 @@
       "ar": "شخصية غير قابلة للعب"
     }
   ],
-  "character_names": [],
+  "character_names": [
+    {
+      "en": "Franklin",
+      "ar": "فرانكلين"
+    },
+    {
+      "en": "Lamar",
+      "ar": "لامار"
+    },
+    {
+      "en": "Niko",
+      "ar": "نيكو"
+    },
+    {
+      "en": "Roman",
+      "ar": "رومان"
+    },
+    {
+      "en": "Arthur Morgan",
+      "ar": "آرثر مورغان"
+    },
+    {
+      "en": "John Marston",
+      "ar": "جون مارستون"
+    },
+    {
+      "en": "Ellie",
+      "ar": "إيلي"
+    },
+    {
+      "en": "Joel",
+      "ar": "جويل"
+    },
+    {
+      "en": "Geralt",
+      "ar": "جيرالت"
+    },
+    {
+      "en": "Kratos",
+      "ar": "كراتوس"
+    },
+    {
+      "en": "Aloy",
+      "ar": "ألوي"
+    },
+    {
+      "en": "Ezio",
+      "ar": "إتسيو"
+    },
+    {
+      "en": "Lara Croft",
+      "ar": "لارا كروفت"
+    },
+    {
+      "en": "Marcus",
+      "ar": "ماركوس"
+    },
+    {
+      "en": "Dutch",
+      "ar": "داتش"
+    },
+    {
+      "en": "Abby",
+      "ar": "آبي"
+    },
+    {
+      "en": "Tommy",
+      "ar": "تومي"
+    },
+    {
+      "en": "CJ",
+      "ar": "سي جي"
+    },
+    {
+      "en": "Vito",
+      "ar": "فيتو"
+    },
+    {
+      "en": "Mafia",
+      "ar": "المافيا"
+    }
+  ],
   "location_names": [],
   "factions": [
     {
