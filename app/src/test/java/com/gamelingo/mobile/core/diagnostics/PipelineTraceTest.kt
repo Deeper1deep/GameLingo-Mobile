@@ -24,6 +24,35 @@ class PipelineTraceTest {
         PipelineTrace.clear()
     }
 
+    @Test fun `latency summary aggregates queue wait engine total and batch sizes`() {
+        PipelineTrace.clear()
+        // engine 100..1000 step 100, queue wait = engine/10, total = engine+50.
+        for (i in 1..10L) {
+            PipelineTrace.record(
+                PipelineTrace.Event(
+                    i, i, "accepted", "e", 10, 12, emptyList(), false, false,
+                    engineMillis = i * 100,
+                    queueWaitMillis = i * 10,
+                    totalMillis = i * 100 + 50,
+                    batchSize = if (i > 8) 4 else 1,
+                ),
+            )
+        }
+        val s = PipelineTrace.latencySummary()
+        assertEquals(10, s.events)
+        assertEquals(50L, s.queueWaitP50Ms)
+        assertEquals(100L, s.queueWaitP95Ms)
+        assertEquals(500L, s.engineP50Ms)
+        assertEquals(1_000L, s.engineP95Ms)
+        assertEquals(550L, s.totalP50Ms)
+        assertEquals(1_050L, s.totalP95Ms)
+        assertEquals(2, s.batchedEvents)
+        assertEquals(4, s.maxBatchSize)
+        assertEquals(true, PipelineTrace.export().contains("latency events=10"))
+        PipelineTrace.clear()
+        assertEquals(-1L, PipelineTrace.latencySummary().engineP50Ms)
+    }
+
     @Test fun `ocr stage is bounded, metadata only and reports missing confidence as unavailable`() {
         PipelineTrace.clear()
         fun o(i: Long, c: Float?) = PipelineTrace.OcrEvent(i, 1080, 2340, 1080, 300, "0,2000,1080,2300", 2, c, 40, 38, "OFF", 12)

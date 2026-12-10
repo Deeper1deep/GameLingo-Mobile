@@ -19,6 +19,12 @@ object PipelineTrace {
         val retried: Boolean,
         val fromCache: Boolean,
         val engineMillis: Long,
+        /** Time the line waited in the worker queue before processing; -1 unknown. */
+        val queueWaitMillis: Long = -1L,
+        /** Capture-to-result latency for this line; -1 unknown. */
+        val totalMillis: Long = -1L,
+        /** Lines carried by the request that answered this line (1 = single). */
+        val batchSize: Int = 1,
     )
 
     /**
@@ -62,6 +68,47 @@ object PipelineTrace {
 
     fun snapshot(): List<Event> = synchronized(events) { events.toList() }
 
+    /**
+     * Stage-latency aggregates over the recorded events, so speed work is
+     * measured (queue wait vs engine vs total, batch sizes) instead of
+     * guessed. Percentiles are nearest-rank; -1 when nothing was recorded.
+     */
+    data class LatencySummary(
+        val events: Int,
+        val queueWaitP50Ms: Long,
+        val queueWaitP95Ms: Long,
+        val engineP50Ms: Long,
+        val engineP95Ms: Long,
+        val totalP50Ms: Long,
+        val totalP95Ms: Long,
+        val batchedEvents: Int,
+        val maxBatchSize: Int,
+    )
+
+    fun latencySummary(): LatencySummary {
+        val all = snapshot()
+        fun percentile(values: List<Long>, fraction: Double): Long {
+            if (values.isEmpty()) return -1L
+            val sorted = values.sorted()
+            val rank = kotlin.math.ceil(fraction * sorted.size).toInt().coerceIn(1, sorted.size)
+            return sorted[rank - 1]
+        }
+        val queueWaits = all.map { it.queueWaitMillis }.filter { it >= 0L }
+        val engines = all.map { it.engineMillis }.filter { it >= 0L }
+        val totals = all.map { it.totalMillis }.filter { it >= 0L }
+        return LatencySummary(
+            events = all.size,
+            queueWaitP50Ms = percentile(queueWaits, 0.50),
+            queueWaitP95Ms = percentile(queueWaits, 0.95),
+            engineP50Ms = percentile(engines, 0.50),
+            engineP95Ms = percentile(engines, 0.95),
+            totalP50Ms = percentile(totals, 0.50),
+            totalP95Ms = percentile(totals, 0.95),
+            batchedEvents = all.count { it.batchSize > 1 },
+            maxBatchSize = all.maxOfOrNull { it.batchSize } ?: 0,
+        )
+    }
+
     fun clear() {
         synchronized(events) { events.clear() }
         synchronized(ocrEvents) { ocrEvents.clear() }
@@ -79,10 +126,19 @@ object PipelineTrace {
                     "raw=${o.rawChars}c norm=${o.normalizedChars}c pre=${o.preprocess} ms=${o.ocrMillis}",
             )
         }
+        val summary = latencySummary()
+        appendLine(
+            "latency events=${summary.events} queueWait p50=${summary.queueWaitP50Ms}ms " +
+                "p95=${summary.queueWaitP95Ms}ms engine p50=${summary.engineP50Ms}ms " +
+                "p95=${summary.engineP95Ms}ms total p50=${summary.totalP50Ms}ms " +
+                "p95=${summary.totalP95Ms}ms batched=${summary.batchedEvents} " +
+                "maxBatch=${summary.maxBatchSize}",
+        )
         for (e in snapshot()) {
             appendLine(
                 "t=${e.atMillis} id=${e.subtitleId} ${e.outcome} engine=${e.engineId} " +
                     "src=${e.sourceChars}c out=${e.outputChars}c ms=${e.engineMillis} " +
+                    "qw=${e.queueWaitMillis} total=${e.totalMillis} batch=${e.batchSize} " +
                     "retry=${e.retried} cache=${e.fromCache} issues=${e.issues.joinToString(",")}",
             )
         }

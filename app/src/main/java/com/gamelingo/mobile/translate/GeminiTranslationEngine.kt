@@ -2,9 +2,16 @@ package com.gamelingo.mobile.translate
 
 import com.gamelingo.mobile.data.settings.SettingsRepository
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import retrofit2.HttpException
 
 /**
@@ -21,6 +28,8 @@ import retrofit2.HttpException
 class GeminiTranslationEngine @Inject constructor(
     private val api: GeminiApi,
     private val settingsRepository: SettingsRepository,
+    /** The same client Retrofit uses, so warm-up fills the shared connection pool. */
+    private val okHttp: OkHttpClient = OkHttpClient(),
 ) : TranslationEngine {
 
     override val engineId: String = ENGINE_ID
@@ -31,8 +40,51 @@ class GeminiTranslationEngine @Inject constructor(
      */
     internal var gate: OnlineRequestGate = OnlineRequestGate.shared
 
-    /** Nothing to warm up: the model runs in the cloud. */
-    override suspend fun ensureReady() = Unit
+    /** Last connection warm-up, so session restarts do not re-probe constantly. */
+    private val lastWarmupAtMs = AtomicLong(0L)
+
+    /** Injectable clock and probe for tests. */
+    internal var nowMs: () -> Long = System::currentTimeMillis
+    internal var warmupProbe: suspend () -> Unit = { probeConnection() }
+
+    /**
+     * Warms DNS + TLS + HTTP/2 to the Gemini host at session start, so the
+     * first subtitle does not pay the whole handshake (often the slowest
+     * part of the first online line). Best-effort and quota-free: the probe
+     * is an unauthenticated models-list request that the API rejects, sent
+     * through the SAME OkHttp client Retrofit uses so the pooled connection
+     * is reused. It never goes through the request gate and never counts
+     * against the per-minute budget. Failure is silent: the first real
+     * request simply pays the handshake as before.
+     */
+    override suspend fun ensureReady() {
+        val now = nowMs()
+        val last = lastWarmupAtMs.get()
+        if (last != 0L && now - last < WARMUP_MIN_INTERVAL_MS) return
+        if (!lastWarmupAtMs.compareAndSet(last, now)) return
+        try {
+            warmupProbe()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // Offline, DNS failure, timeout: warm-up is an optimisation,
+            // never a session failure.
+        }
+    }
+
+    private suspend fun probeConnection() {
+        val client = okHttp.newBuilder()
+            .callTimeout(WARMUP_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .build()
+        val request = Request.Builder().url(WARMUP_URL).get().build()
+        withContext(Dispatchers.IO) {
+            client.newCall(request).execute().use { response ->
+                // Any HTTP answer proves DNS+TLS+HTTP/2 are warm; the body
+                // (an auth error, by design) is discarded unread.
+                response.code
+            }
+        }
+    }
 
     override suspend fun translate(request: TranslationRequest): TranslationResult {
         val apiKey = settingsRepository.settings.first().onlineApiKey.trim()
@@ -183,6 +235,13 @@ class GeminiTranslationEngine @Inject constructor(
         const val ENGINE_ID = "gemini-flash-lite"
         /** Low: translation wants the faithful rendering, not a creative one. */
         const val TEMPERATURE = 0.15
+
+        /** Unauthenticated probe target on the API host; rejected, quota-free. */
+        const val WARMUP_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+        const val WARMUP_TIMEOUT_SEC = 5L
+
+        /** Pooled connections idle out in minutes; re-warm at most this often. */
+        const val WARMUP_MIN_INTERVAL_MS = 5 * 60_000L
 
         /**
          * Output budget proportional to the source line: a fixed 256 tokens

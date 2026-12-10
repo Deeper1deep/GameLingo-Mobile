@@ -42,6 +42,12 @@ data class QueuedRequest(
      * the line did not go stale by choice.
      */
     val forcedWaitBaseMs: Long = 0L,
+    /**
+     * How many times this line was deferred behind a fresher on-screen line
+     * (see the fresh-first rule in the consumer). Bounded so a superseded
+     * line still reaches the history instead of starving under fast dialogue.
+     */
+    val deferrals: Int = 0,
 )
 
 /** What a batch processor reports back to the worker. It never throws for a single bad line. */
@@ -495,6 +501,30 @@ class TranslationWorker(
                     wakeup.receive()
                     continue
                 }
+                // Fresh-first, deep backlog only: when more lines are
+                // waiting than one batch can carry, a line that already
+                // left the screen must not spend the next provider request
+                // ahead of the line the user is looking at now; under fast
+                // dialogue strict FIFO translated gone lines while the
+                // live one expired behind them. Within one batch the live
+                // line is NOT delayed by its predecessors (same request),
+                // so normal bursts keep dialogue order and context. The
+                // superseded line is deferred to the back (it still
+                // reaches the history), bounded by MAX_DEFERRALS so
+                // continuous dialogue cannot starve it forever. When every
+                // waiting line is superseded, FIFO order is kept.
+                if (request.deferrals < MAX_DEFERRALS && !isRelevant(request)) {
+                    val freshBeyondBatch = synchronized(queueLock) {
+                        queue.size >= maxBatchLines && queue.any { isRelevant(it) }
+                    }
+                    if (freshBeyondBatch) {
+                        synchronized(queueLock) {
+                            queue.addLast(request.copy(deferrals = request.deferrals + 1))
+                        }
+                        log("deferred superseded #${request.id} behind the live line")
+                        continue
+                    }
+                }
                 val batching = batchProcessor != null
                 if (batching) {
                     // Waits apply only to lines that will actually go online:
@@ -585,12 +615,23 @@ class TranslationWorker(
                         unpark()
                         continue
                     }
-                    // Close to the request budget: gather waiting lines for a
-                    // moment so one request carries more of them. Short: a
+                    // Adaptive gathering: the closer the minute budget, the
+                    // longer lines are gathered so one request carries more
+                    // of them; with lines already waiting there is nothing
+                    // to gather FOR, so a backlog batches at once instead of
+                    // paying a delay that buys nothing. Short throughout: a
                     // subtitle cannot wait seconds for batching efficiency.
-                    if (online && recentOnlineRequests() >= softRequestsPerMinute) {
-                        delay(coalesceWindowMs)
-                        lastProgressAtMillis = now()
+                    if (online) {
+                        val windowMs = coalesceWindowFor(
+                            recentRequests = recentOnlineRequests(),
+                            softRequestsPerMinute = softRequestsPerMinute,
+                            fullWindowMs = coalesceWindowMs,
+                            queueWaiting = synchronized(queueLock) { queue.isNotEmpty() },
+                        )
+                        if (windowMs > 0L) {
+                            delay(windowMs)
+                            lastProgressAtMillis = now()
+                        }
                     }
                     val batch = takeBatch(request)
                     if (batch.size >= 2) {
@@ -1055,6 +1096,37 @@ class TranslationWorker(
          * left the screen, so the window is a fraction of a second.
          */
         const val DEFAULT_COALESCE_WINDOW_MS = 500L
+
+        /** Request rate (per minute) where a short gathering window starts. */
+        const val GATHER_FROM_REQUESTS_PER_MINUTE = 6
+
+        /** Gathering window between [GATHER_FROM_REQUESTS_PER_MINUTE] and the soft budget. */
+        const val SHORT_COALESCE_WINDOW_MS = 250L
+
+        /** Most times a superseded line may be deferred behind the live line. */
+        const val MAX_DEFERRALS = 4
+
+        /**
+         * Gathering window for the next online send. Pure, so the policy is
+         * unit-tested without virtual time:
+         * - lines already waiting: 0 (batch them now; delay buys nothing);
+         * - at/above the soft budget: the full window;
+         * - sustained dialogue ([GATHER_FROM_REQUESTS_PER_MINUTE]+ requests
+         *   in the last minute): a short window, so pairs of fast lines
+         *   share one request before the budget forces a hard wait;
+         * - otherwise 0: an isolated line never pays for batching.
+         */
+        fun coalesceWindowFor(
+            recentRequests: Int,
+            softRequestsPerMinute: Int,
+            fullWindowMs: Long,
+            queueWaiting: Boolean,
+        ): Long = when {
+            queueWaiting -> 0L
+            recentRequests >= softRequestsPerMinute -> fullWindowMs
+            recentRequests >= GATHER_FROM_REQUESTS_PER_MINUTE -> SHORT_COALESCE_WINDOW_MS
+            else -> 0L
+        }
 
         /** Most forced-wait credit a line can earn against its queue age. */
         const val MAX_FORCED_WAIT_CREDIT_MS = 600_000L

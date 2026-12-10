@@ -123,6 +123,8 @@ class TranslationCoordinatorRateLimitTest {
         )
         val gemini = GeminiTranslationEngine(api, settings)
         gemini.gate = OnlineRequestGate.shared
+        // No real network in unit tests: session warm-up must not probe.
+        gemini.warmupProbe = { }
         val local = object : TranslationEngine {
             override val engineId = "mlkit-ondevice"
             override suspend fun ensureReady() = Unit

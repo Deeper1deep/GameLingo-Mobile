@@ -233,6 +233,9 @@ class TranslationCoordinator @Inject constructor(
         // "I"); anything uncertain stays exactly as read.
         val cleaned = com.gamelingo.mobile.core.text.OcrPreprocessor.clean(queued.text).text
         val request = if (cleaned.isNotBlank() && cleaned != queued.text) queued.copy(text = cleaned) else queued
+        // Stage latency for the diagnostics trace: how long this line sat
+        // in the worker queue before processing started.
+        val queueWaitMs = (System.currentTimeMillis() - queued.enqueuedAtMillis).coerceAtLeast(0L)
         // Session generation guard: if the session stops or restarts while
         // this request is in flight, its result belongs to the old session
         // and must not be published into the new one.
@@ -329,6 +332,9 @@ class TranslationCoordinator @Inject constructor(
                                 attempt.value.first.translatedText.length,
                                 attempt.value.second.issues.map { it.name }, attempt.retried,
                                 false, (System.nanoTime() - engineStartNanos) / NANOS_PER_MS,
+                                queueWaitMillis = queueWaitMs,
+                                totalMillis = (System.currentTimeMillis() - request.capturedAtMillis)
+                                    .coerceAtLeast(0L),
                             ),
                         )
                         throw RejectedOutputException()
@@ -376,6 +382,9 @@ class TranslationCoordinator @Inject constructor(
                     finalResult.engineId, request.text.length, finalResult.translatedText.length,
                     inspection.issues.map { it.name }, attempt.retried, false,
                     (System.nanoTime() - engineStartNanos) / NANOS_PER_MS,
+                    queueWaitMillis = queueWaitMs,
+                    totalMillis = (System.currentTimeMillis() - request.capturedAtMillis)
+                        .coerceAtLeast(0L),
                 ),
             )
             if (settings.cacheEnabled) {
@@ -563,6 +572,7 @@ class TranslationCoordinator @Inject constructor(
                 understandingHints = understandingHolder.get().promptHints(item.request.text, arabicMode),
             )
         }
+        val batchStartNanos = System.nanoTime()
         val answers: List<String?>? = try {
             withTimeout(settings.requestTimeoutSec * BATCH_TIMEOUT_FACTOR_MS) { hybridEngine.translateBatch(requests) }
         } catch (timeout: TimeoutCancellationException) {
@@ -639,6 +649,21 @@ class TranslationCoordinator @Inject constructor(
                 )
                 else -> TranslationResult(translated, GeminiTranslationEngine.ENGINE_ID)
             }
+            // Batch lines were invisible in the latency trace; record them
+            // with the batch's engine time and each line's own queue wait.
+            com.gamelingo.mobile.core.diagnostics.PipelineTrace.record(
+                com.gamelingo.mobile.core.diagnostics.PipelineTrace.Event(
+                    System.currentTimeMillis(), item.request.subtitleId, "accepted",
+                    result.engineId, item.request.text.length, result.translatedText.length,
+                    inspection.issues.map { it.name }, false, false,
+                    (System.nanoTime() - batchStartNanos) / NANOS_PER_MS,
+                    queueWaitMillis = (System.currentTimeMillis() - item.queued.enqueuedAtMillis)
+                        .coerceAtLeast(0L),
+                    totalMillis = (System.currentTimeMillis() - item.request.capturedAtMillis)
+                        .coerceAtLeast(0L),
+                    batchSize = pending.size,
+                ),
+            )
             if (settings.cacheEnabled) {
                 cache.put(
                     item.request.text,
