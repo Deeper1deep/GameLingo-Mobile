@@ -111,7 +111,13 @@ class DataStoreSettingsRepository @Inject constructor(
             cloudTranslationOptIn = prefs[KEY_CLOUD_OPT_IN] ?: false,
             autoOnlineFallback = prefs[KEY_AUTO_ONLINE_FALLBACK] ?: false,
             localAiWifiOnly = prefs[KEY_LOCAL_AI_WIFI_ONLY] ?: true,
-            gemmaHdOptIn = prefs[KEY_GEMMA_HD_OPT_IN] ?: false,
+            // Unset = on: the model only exists on disk because the user
+            // deliberately downloaded ~2GB, and silently serving Marian
+            // instead made local mode literal MSA (device finding). An
+            // explicit off in settings is stored and preserved; the chain's
+            // thermal/memory gates still protect weak devices, and with no
+            // model installed this flag changes nothing.
+            gemmaHdOptIn = prefs[KEY_GEMMA_HD_OPT_IN] ?: true,
             arabicTranslationMode = parseEnumOrDefault(
                 prefs[KEY_ARABIC_TRANSLATION_MODE],
                 ArabicTranslationMode.EGYPTIAN_ARABIC,

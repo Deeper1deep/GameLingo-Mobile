@@ -248,6 +248,14 @@ class SettingsViewModel @Inject constructor(
         val wifiOnly = settings.value.localAiWifiOnly
         try {
             localModelManager.download(modelId, preferWifi = wifiOnly)
+            // Downloading the ~2GB HD model IS the opt-in: without this the
+            // chain silently kept serving Marian and the user's local mode
+            // stayed literal MSA despite the big model on disk (device
+            // finding). The thermal/memory gates in the chain still apply,
+            // and the switch in settings can turn it back off.
+            if (modelId == com.gamelingo.mobile.translate.local.LocalModelManager.MODEL_TRANSLATEGEMMA) {
+                repository.setGemmaHdOptIn(true)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

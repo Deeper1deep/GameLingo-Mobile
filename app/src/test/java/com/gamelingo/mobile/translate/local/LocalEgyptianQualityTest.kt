@@ -233,7 +233,7 @@ class LocalEgyptianQualityTest {
         assertEquals(LocalBenchmark.CASES.size, report.total)
     }
 
-    // ---- dictionary v5 ----
+    // ---- dictionary v6 ----
 
     private fun dictionary(): EgyptianDictionary {
         val stream = javaClass.classLoader?.getResourceAsStream("egyptian_dictionary.json")
@@ -242,9 +242,9 @@ class LocalEgyptianQualityTest {
         return EgyptianDictionary.load(text)
     }
 
-    @Test fun `v5 egyptian glossary and character names feed pre-translation hints`() {
+    @Test fun `v6 egyptian glossary and character names feed pre-translation hints`() {
         val dict = dictionary()
-        assertEquals(5, dict.version)
+        assertEquals(6, dict.version)
         val egyHints = dict.glossaryTerms("Niko, your health is low, grab the loot!", egy)
         assertEquals("الصحة", egyHints["health"])
         assertEquals("الغنايم", egyHints["loot"])

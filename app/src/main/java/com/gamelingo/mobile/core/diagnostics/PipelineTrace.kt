@@ -109,6 +109,45 @@ object PipelineTrace {
         )
     }
 
+    /** Per-engine latency, so local vs online timing compares on one screen. */
+    data class EngineLatency(
+        val engineId: String,
+        val events: Int,
+        val engineP50Ms: Long,
+        val engineP95Ms: Long,
+        val totalP50Ms: Long,
+        val lastEngineMs: Long,
+    )
+
+    /**
+     * Latency grouped by base engine id (tags stripped), most recent
+     * engine first. Recorded in release builds too: metadata only
+     * (engine id + timings), never text.
+     */
+    fun latencyByEngine(): List<EngineLatency> {
+        val all = snapshot().filter { it.outcome == "accepted" || it.outcome == "rescued" }
+        fun percentile(values: List<Long>, fraction: Double): Long {
+            if (values.isEmpty()) return -1L
+            val sorted = values.sorted()
+            val rank = kotlin.math.ceil(fraction * sorted.size).toInt().coerceIn(1, sorted.size)
+            return sorted[rank - 1]
+        }
+        return all.groupBy { it.engineId.substringBefore('+') }
+            .map { (engine, events) ->
+                EngineLatency(
+                    engineId = engine,
+                    events = events.size,
+                    engineP50Ms = percentile(events.map { it.engineMillis }.filter { it >= 0L }, 0.50),
+                    engineP95Ms = percentile(events.map { it.engineMillis }.filter { it >= 0L }, 0.95),
+                    totalP50Ms = percentile(events.map { it.totalMillis }.filter { it >= 0L }, 0.50),
+                    lastEngineMs = events.last().engineMillis,
+                )
+            }
+            .sortedByDescending { engine ->
+                all.indexOfLast { it.engineId.substringBefore('+') == engine.engineId }
+            }
+    }
+
     fun clear() {
         synchronized(events) { events.clear() }
         synchronized(ocrEvents) { ocrEvents.clear() }
@@ -135,6 +174,13 @@ object PipelineTrace {
                 "p95=${summary.totalP95Ms}ms batched=${summary.batchedEvents} " +
                 "maxBatch=${summary.maxBatchSize}",
         )
+        for (engine in latencyByEngine()) {
+            appendLine(
+                "engineLatency ${engine.engineId} events=${engine.events} " +
+                    "engine p50=${engine.engineP50Ms}ms p95=${engine.engineP95Ms}ms " +
+                    "total p50=${engine.totalP50Ms}ms last=${engine.lastEngineMs}ms",
+            )
+        }
         for (e in snapshot()) {
             appendLine(
                 "t=${e.atMillis} id=${e.subtitleId} ${e.outcome} engine=${e.engineId} " +

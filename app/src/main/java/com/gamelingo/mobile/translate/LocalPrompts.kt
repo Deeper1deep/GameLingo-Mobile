@@ -12,9 +12,10 @@ object LocalPrompts {
      * Bump when the local prompt shape changes (few-shot examples, context
      * format, sampling): part of the cache key for local-engine results, so
      * a prompt upgrade never serves pre-upgrade literal output. v2 = phase-3
-     * Egyptian few-shot + translated context + sampling 0.45.
+     * Egyptian few-shot + translated context + sampling 0.45. v3 = slang
+     * trap examples + adaptive (trimmed) few-shot/context for short lines.
      */
-    const val VERSION = 2
+    const val VERSION = 3
 
     /**
      * Dialect mandate: natural spoken Egyptian, preserve profanity intensity,

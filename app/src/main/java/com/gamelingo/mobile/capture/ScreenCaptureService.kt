@@ -1016,20 +1016,37 @@ class ScreenCaptureService : Service() {
             }
             if (text.isEmpty()) return
 
-            val readConfidence = com.gamelingo.mobile.core.capture.confidenceOfText(shiftedBlocks, text)
+            // Non-dialogue filter: credits/name runs and fragments never
+            // reach stability, dedup or translation (they polluted history
+            // and context on device); a credits prefix glued to a real
+            // "Speaker: dialogue" tail is stripped, keeping the dialogue.
+            val dialogueText = when (
+                val filtered = com.gamelingo.mobile.core.text.DialogueTextFilter.clean(text)
+            ) {
+                is com.gamelingo.mobile.core.text.DialogueTextFilter.Result.Keep -> filtered.text
+                is com.gamelingo.mobile.core.text.DialogueTextFilter.Result.Reject -> {
+                    com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
+                        reason = com.gamelingo.mobile.core.diagnostics.LostLineReason.NON_DIALOGUE,
+                        sourceChars = text.length,
+                    )
+                    return
+                }
+            }
+
+            val readConfidence = com.gamelingo.mobile.core.capture.confidenceOfText(shiftedBlocks, dialogueText)
             TranslationSessionBus.onConfidenceSample(readConfidence != null)
-            if (settings.ignoreUnstableText && !stabilityTracker.offer(text, readConfidence)) {
+            if (settings.ignoreUnstableText && !stabilityTracker.offer(dialogueText, readConfidence)) {
                 TranslationSessionBus.onUnstableRejected()
                 com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
                     reason = com.gamelingo.mobile.core.diagnostics.LostLineReason.OCR_UNSTABLE,
-                    sourceChars = text.length,
+                    sourceChars = dialogueText.length,
                 )
                 return
             }
-            if (settings.dedupEnabled && !deduplicator.shouldDeliver(text)) {
+            if (settings.dedupEnabled && !deduplicator.shouldDeliver(dialogueText)) {
                 com.gamelingo.mobile.core.diagnostics.LostLineDiagnostics.recordLost(
                     reason = com.gamelingo.mobile.core.diagnostics.LostLineReason.DEDUPED,
-                    sourceChars = text.length,
+                    sourceChars = dialogueText.length,
                 )
                 return
             }
@@ -1038,20 +1055,20 @@ class ScreenCaptureService : Service() {
             // text), and only when the user asked: the pixel pass is cheap
             // but not free, and the frame is recycled in the finally below.
             val sourceColors = if (settings.preserveSourceColors) {
-                detectSourceColors(fullBitmap, shiftedBlocks, text)
+                detectSourceColors(fullBitmap, shiftedBlocks, dialogueText)
             } else {
                 emptyList()
             }
             TranslationSessionBus.onNewLine(
-                text = text,
+                text = dialogueText,
                 capturedAtMillis = System.currentTimeMillis(),
                 sourceColors = sourceColors,
                 sourceBox = com.gamelingo.mobile.core.overlay.NormalizedBox.ofBlocks(
-                    shiftedBlocks, text, geometry.width, geometry.height,
+                    shiftedBlocks, dialogueText, geometry.width, geometry.height,
                 ),
             )
             CaptureHealth.onLinePublished()
-            PipelineTiming.mark("line_published", 0, "len=${text.length}")
+            PipelineTiming.mark("line_published", 0, "len=${dialogueText.length}")
         } finally {
             // Never recycle the same bitmap twice: the cropped bitmap may BE
             // the full bitmap when no region crop applies.

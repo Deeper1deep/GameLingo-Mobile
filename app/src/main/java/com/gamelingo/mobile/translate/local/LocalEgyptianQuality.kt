@@ -55,6 +55,11 @@ object EgyptianFewShot {
     const val MAX_EXAMPLES = 6
     const val MAX_EXAMPLE_CHARS = 720
 
+    /** Short plain lines: fewer examples, same register anchor, less prefill. */
+    const val SHORT_LINE_CHARS = 60
+    const val SHORT_LINE_MAX_EXAMPLES = 3
+    const val SHORT_LINE_MAX_EXAMPLE_CHARS = 360
+
     val EXAMPLES: List<FewShotExample> = listOf(
         FewShotExample("You have got to be kidding me.", "إنت بتهزر أكيد.", FewShotExample.Category.IDIOM),
         FewShotExample("Break a leg!", "بالتوفيق!", FewShotExample.Category.IDIOM),
@@ -82,6 +87,29 @@ object EgyptianFewShot {
         FewShotExample("Your health is low.", "صحتك قليلة.", FewShotExample.Category.HUD),
         FewShotExample("Save your progress?", "تحفظ تقدمك؟", FewShotExample.Category.HUD),
         FewShotExample("The boss is weak to fire.", "الزعيم ضعيف قدام النار.", FewShotExample.Category.GAME),
+        // Device-observed slang traps (0.9.5): match the online register.
+        FewShotExample("Bro, I'm telling you, this place is the shit.", "يا صاحبي، بقولك المكان ده تحفة.", FewShotExample.Category.IDIOM),
+        FewShotExample("This is bullshit.", "ده كلام فاضي.", FewShotExample.Category.EMOTION),
+        FewShotExample("I don't know why we fuck with any place else.", "معرفش ليه نروح أي مكان تاني.", FewShotExample.Category.IDIOM),
+        FewShotExample("I'll just go out on my own.", "هطلع لوحدي وخلاص.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("Make it two and the menu.", "خليهم اتنين وهات المنيو.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("We'll go shopping.", "هنروح نتسوق.", FewShotExample.Category.DIALOGUE),
+        FewShotExample(
+            "Then we can take the time to make a plan that's not fuckin' stupid.",
+            "وبعدين نقدر ناخد وقتنا ونعمل خطة مش غبية متناكة.",
+            FewShotExample.Category.DIALOGUE,
+        ),
+        FewShotExample(
+            "Yo, I'm here for it, bro, ready. Show it to me, let me see.",
+            "أيوه يا صاحبي، أنا جاي عشان كده وجاهز. ورّيهولي، خلّيني أشوف.",
+            FewShotExample.Category.IDIOM,
+        ),
+    )
+
+    /** Signals that a line needs the full example set, not the trimmed one. */
+    private val SLANG_WORDS = Regex(
+        """\b(bro|bullshit|shit|fuck|fuckin|damn|hell|yeah|nah|gonna|wanna|gotta|ain't|yo)\b""",
+        RegexOption.IGNORE_CASE,
     )
 
     private val THREAT_WORDS = Regex(
@@ -125,17 +153,24 @@ object EgyptianFewShot {
         wanted += FewShotExample.Category.DIALOGUE
         wanted += FewShotExample.Category.EMOTION
 
+        // Adaptive budget (local latency): prefill is paid per line, so a
+        // short plain line gets a trimmed anchor set; slang/idiom signals
+        // keep the full set because that is where literal output happens.
+        val trimmed = text.length <= SHORT_LINE_CHARS && !SLANG_WORDS.containsMatchIn(text)
+        val maxExamples = if (trimmed) SHORT_LINE_MAX_EXAMPLES else MAX_EXAMPLES
+        val maxChars = if (trimmed) SHORT_LINE_MAX_EXAMPLE_CHARS else MAX_EXAMPLE_CHARS
+
         val picked = ArrayList<FewShotExample>()
         var chars = 0
         for (category in wanted) {
             for (example in EXAMPLES) {
                 if (example.category != category || example in picked) continue
                 val cost = example.english.length + example.egyptian.length
-                if (picked.size >= MAX_EXAMPLES || chars + cost > MAX_EXAMPLE_CHARS) break
+                if (picked.size >= maxExamples || chars + cost > maxChars) break
                 picked += example
                 chars += cost
             }
-            if (picked.size >= MAX_EXAMPLES) break
+            if (picked.size >= maxExamples) break
         }
         return picked
     }
@@ -153,6 +188,7 @@ object LocalPromptBuilder {
 
     const val MAX_GLOSSARY_HINTS = 12
     const val MAX_CONTEXT_PAIRS = 3
+    const val SHORT_LINE_CONTEXT_PAIRS = 2
     const val MAX_CONTEXT_CHARS = 900
 
     /** Rough prefill estimate for budget tests; Arabic tokenizes denser. */
@@ -211,11 +247,18 @@ object LocalPromptBuilder {
      * Falls back to English-only context lines when pairs are unavailable.
      */
     private fun contextBlock(request: TranslationRequest): String {
-        val pairs = request.contextPairs.takeLast(MAX_CONTEXT_PAIRS)
+        // Short lines pay less prefill: two context pairs anchor names and
+        // register; longer/complex lines keep the full three.
+        val maxPairs = if (request.text.length <= EgyptianFewShot.SHORT_LINE_CHARS) {
+            SHORT_LINE_CONTEXT_PAIRS
+        } else {
+            MAX_CONTEXT_PAIRS
+        }
+        val pairs = request.contextPairs.takeLast(maxPairs)
         if (pairs.isEmpty()) {
             if (request.contextLines.isEmpty()) return ""
             val sb = StringBuilder("Previous lines (context only, do not translate):\n")
-            request.contextLines.takeLast(MAX_CONTEXT_PAIRS).forEach {
+            request.contextLines.takeLast(maxPairs).forEach {
                 sb.append("- ").append(flatten(it)).append('\n')
             }
             return sb.toString()
@@ -268,7 +311,7 @@ object LocalQualityCheck {
     // Stiff MSA function words that mark a literal/fusha rendering when no
     // Egyptian marker balances them.
     private val MSA_MARKERS = Regex(
-        """(?<![\p{IsArabic}])(سوف|لقد|إنّ|إن|أنّ|لدى|لديه|لديها|حيث|إذ|لذا|لذلك|إذن|أيضًا|ايضا|جدًا|جدا|الآن|الان|هنا|هناك|ماذا|لماذا|كيف|متى|أين|اين|هذا|هذه|ذلك|تلك|الذي|التي)(?![\p{IsArabic}])""",
+        """(?<![\p{IsArabic}])(سوف|لقد|إنّ|إن|أنّ|لدى|لديه|لديها|حيث|إذ|لذا|لذلك|إذن|أيضًا|ايضا|جدًا|جدا|الآن|الان|هنا|هناك|ماذا|لماذا|كيف|متى|أين|اين|هذا|هذه|ذلك|تلك|الذي|التي|فقط|بمفردي|بمفرده|بمفردها|هراء|لست|ليس|ليست|أريد|يريد|تريد|يجب|يمكننا|يمكنني|أستطيع|يستطيع|سأذهب|سنذهب|سيذهب|أذهب|يذهب|نذهب)(?![\p{IsArabic}])""",
     )
     private val EGYPTIAN_MARKERS = Regex(
         """(?<![\p{IsArabic}])(مش|ده|دي|دول|دلوقتي|عايز|عايزة|إيه|ايه|ازاي|إزاي|كده|اللي|فين|علشان|عشان|كمان|برضه|لسه|أوي|اوي|خالص|بقى|يعني|طيب|خلاص)(?![\p{IsArabic}])""",
@@ -404,6 +447,12 @@ object LocalBenchmark {
         Case("She spilled the beans.", "قالت السر كله.", "idiom", forbidden = listOf("فول", "فاصوليا")),
         Case("That costs an arm and a leg.", "ده غالي أوي.", "idiom", forbidden = listOf("دراع", "رجل")),
         Case("Stay frosty.", "خليك صاحي ومركز.", "warning", forbidden = listOf("تلج", "متجمد")),
+        // Device-observed traps (0.9.5 local test).
+        Case("This is bullshit.", "ده كلام فاضي.", "slang", forbidden = listOf("هراء")),
+        Case("Bro, this place is the shit.", "يا صاحبي، المكان ده تحفة.", "slang", forbidden = listOf("إخوانه", "الطرف")),
+        Case("I don't know why we fuck with any place else.", "معرفش ليه نروح أي مكان تاني.", "slang", forbidden = listOf("نعيش مع", "لا أعرف"), expectNegation = true),
+        Case("I'll just go out on my own.", "هطلع لوحدي وخلاص.", "dialogue", forbidden = listOf("سأذهب", "بمفردي", "فقط")),
+        Case("Make it two and the menu.", "خليهم اتنين وهات المنيو.", "dialogue", forbidden = listOf("اجعلها")),
     )
 
     fun score(case: Case, output: String): CaseScore {
