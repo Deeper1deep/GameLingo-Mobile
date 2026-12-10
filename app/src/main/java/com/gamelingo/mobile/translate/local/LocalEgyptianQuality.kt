@@ -65,6 +65,9 @@ object EgyptianFewShot {
      */
     const val SHORT_LINE_CHARS = 60
 
+    /** SHORT anchors per line; the rest of the slots serve signal categories. */
+    const val SHORT_CATEGORY_CAP = 3
+
     val EXAMPLES: List<FewShotExample> = listOf(
         // Short dialogue/exclamation anchors (device 0.9.6): these exact
         // shapes came back MSA when short lines got generic idiom examples.
@@ -169,33 +172,48 @@ object EgyptianFewShot {
         if (mode != ArabicTranslationMode.EGYPTIAN_ARABIC) return emptyList()
         val kind = LineClassifier.classify(text)
         val isShort = text.length <= SHORT_LINE_CHARS
+        // "Hold on a second." is dialogue, not a hold-the-button UI line:
+        // the classifier's UI verb list must not steal its SHORT anchor.
+        val holdOnDialogue = Regex("""^hold on\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(text.trim())
+        val isUi = kind == LineKind.UI_MESSAGE && !holdOnDialogue
         val wanted = LinkedHashSet<FewShotExample.Category>()
-        when (kind) {
-            LineKind.UI_MESSAGE -> wanted += FewShotExample.Category.HUD
-            LineKind.OBJECTIVE -> wanted += FewShotExample.Category.GAME
+        when {
+            isUi -> wanted += FewShotExample.Category.HUD
+            kind == LineKind.OBJECTIVE -> wanted += FewShotExample.Category.GAME
             else -> Unit
         }
         // Short dialogue/exclamations anchor on short examples FIRST, not
         // on generic idioms: that ordering is what let نعم/حقا/إنهم through.
-        if (isShort && kind != LineKind.UI_MESSAGE && kind != LineKind.OBJECTIVE) {
+        if (isShort && !isUi && kind != LineKind.OBJECTIVE) {
             wanted += FewShotExample.Category.SHORT
         }
         if (GAME_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.GAME
         if (THREAT_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.THREAT
         if (WARNING_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.WARNING
         if (NEGATION_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.NEGATION
-        wanted += FewShotExample.Category.DIALOGUE
+        // IDIOM before DIALOGUE: a slang/idiom line must reach its trap
+        // example (bro/the shit -> جامد) instead of generic dialogue.
         wanted += FewShotExample.Category.IDIOM
+        wanted += FewShotExample.Category.DIALOGUE
         wanted += FewShotExample.Category.EMOTION
         if (!isShort) wanted += FewShotExample.Category.SHORT
 
         // No trimmed set for short lines anymore: full count, same char
-        // cap. Short examples are tiny, so this costs little prefill;
-        // context pairs are where short lines save instead.
+        // cap. But no single category may fill every slot: SHORT anchors
+        // cap at 3 so signal categories (IDIOM/NEGATION/...) always get
+        // in — most dialogue is <=60 chars, and an uncapped SHORT set
+        // starved exactly the examples those lines needed.
         val textWords = text.lowercase().split(Regex("[^a-z']+")).filter { it.length > 2 }.toSet()
         val picked = ArrayList<FewShotExample>()
         var chars = 0
         for (category in wanted) {
+            val categoryCap = if (category == FewShotExample.Category.SHORT) {
+                SHORT_CATEGORY_CAP
+            } else {
+                MAX_EXAMPLES
+            }
+            var inCategoryPicked = 0
             // Within a category, examples sharing words with the line go
             // first, so a slang trap beats a generic idiom for its slot.
             val inCategory = EXAMPLES.filter { it.category == category }
@@ -206,8 +224,13 @@ object EgyptianFewShot {
             for (example in inCategory) {
                 if (example in picked) continue
                 val cost = example.english.length + example.egyptian.length
-                if (picked.size >= MAX_EXAMPLES || chars + cost > MAX_EXAMPLE_CHARS) break
+                if (picked.size >= MAX_EXAMPLES || inCategoryPicked >= categoryCap ||
+                    chars + cost > MAX_EXAMPLE_CHARS
+                ) {
+                    break
+                }
                 picked += example
+                inCategoryPicked++
                 chars += cost
             }
             if (picked.size >= MAX_EXAMPLES) break
