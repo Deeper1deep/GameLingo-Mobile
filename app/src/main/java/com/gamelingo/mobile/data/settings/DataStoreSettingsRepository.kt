@@ -117,6 +117,8 @@ class DataStoreSettingsRepository @Inject constructor(
                 ArabicTranslationMode.EGYPTIAN_ARABIC,
             ),
             userGlossaryTerms = com.gamelingo.mobile.data.settings.parseUserGlossary(prefs[KEY_USER_GLOSSARY]),
+            gameProfiles = parseGameProfiles(prefs[KEY_GAME_PROFILES]),
+            activeGameProfileId = prefs[KEY_ACTIVE_GAME_PROFILE],
             requestTimeoutSec = SettingsConstraints.clampTimeoutSec(
                 prefs[KEY_TIMEOUT_SEC] ?: SettingsConstraints.DEFAULT_TIMEOUT_SEC,
             ),
@@ -435,6 +437,24 @@ class DataStoreSettingsRepository @Inject constructor(
         dataStore.edit { it[KEY_USER_GLOSSARY] = userGlossaryJson.encodeToString(terms) }
     }
 
+    override suspend fun setGameProfiles(profiles: List<GameProfile>) {
+        dataStore.edit { prefs ->
+            prefs[KEY_GAME_PROFILES] = encodeGameProfiles(profiles)
+            // Deleting the active profile must not leave a dangling selection.
+            val active = prefs[KEY_ACTIVE_GAME_PROFILE]
+            if (active != null && profiles.none { it.id == active }) {
+                prefs.remove(KEY_ACTIVE_GAME_PROFILE)
+            }
+        }
+    }
+
+    override suspend fun setActiveGameProfileId(id: String?) {
+        dataStore.edit { prefs ->
+            if (id == null) prefs.remove(KEY_ACTIVE_GAME_PROFILE)
+            else prefs[KEY_ACTIVE_GAME_PROFILE] = id
+        }
+    }
+
     override suspend fun setRequestTimeoutSec(seconds: Int) {
         dataStore.edit { it[KEY_TIMEOUT_SEC] = SettingsConstraints.clampTimeoutSec(seconds) }
     }
@@ -517,6 +537,8 @@ class DataStoreSettingsRepository @Inject constructor(
         val KEY_GEMMA_HD_OPT_IN = booleanPreferencesKey("gemma_hd_opt_in")
         val KEY_ARABIC_TRANSLATION_MODE = stringPreferencesKey("arabic_translation_mode")
         val KEY_USER_GLOSSARY = stringPreferencesKey("user_glossary_terms")
+        val KEY_GAME_PROFILES = stringPreferencesKey("game_profiles_json")
+        val KEY_ACTIVE_GAME_PROFILE = stringPreferencesKey("active_game_profile_id")
 
         internal val userGlossaryJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         val KEY_TIMEOUT_SEC = intPreferencesKey("request_timeout_sec")
