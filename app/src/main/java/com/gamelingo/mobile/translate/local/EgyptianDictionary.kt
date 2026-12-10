@@ -78,7 +78,7 @@ class EgyptianDictionary private constructor(
     )
 
     companion object {
-        const val BUNDLED_VERSION = 1
+        const val BUNDLED_VERSION = 5
 
         fun load(jsonText: String): EgyptianDictionary {
             val data = Json { ignoreUnknownKeys = true }.decodeFromString<DictionaryData>(jsonText)

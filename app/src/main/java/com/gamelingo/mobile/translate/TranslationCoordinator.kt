@@ -255,7 +255,8 @@ class TranslationCoordinator @Inject constructor(
         // lines were translated under the other style and must not steer this one.
         if (lastContextMode != null && lastContextMode != arabicMode) contextMemory.clear()
         lastContextMode = arabicMode
-        val contextLines = contextMemory.select(request.text, settings.contextLines, MAX_CONTEXT_CHARS, sourceOf(request.subtitleId))
+        val contextEntries = contextMemory.selectEntries(request.text, settings.contextLines, MAX_CONTEXT_CHARS, sourceOf(request.subtitleId))
+        val contextLines = contextEntries.map { it.original }
         lastKnownTimeoutMs = settings.requestTimeoutSec * MILLIS_PER_SECOND
         // A forced-local line (batch fallback after an online failure) keys
         // its cache on the local engine it will really use.
@@ -291,6 +292,9 @@ class TranslationCoordinator @Inject constructor(
             val baseRequest = TranslationRequest(
                 text = request.text,
                 contextLines = contextLines,
+                // Previous lines WITH their shown translations + speaker:
+                // the local prompt matches names/pronouns/register to them.
+                contextPairs = contextPairsOf(contextEntries),
                 // Only names a line explicitly labels ("Niko: ...") in the
                 // context being sent or the line itself; never guessed.
                 characterNames = SpeakerNameExtractor.forRequest(contextLines, request.text),
@@ -314,7 +318,7 @@ class TranslationCoordinator @Inject constructor(
                 first = { translateOnce(baseRequest, settings.requestTimeoutSec, arabicMode, request.text, forceLocal) },
                 retry = {
                     translateOnce(
-                        baseRequest.copy(contextLines = emptyList()),
+                        baseRequest.copy(contextLines = emptyList(), contextPairs = emptyList()),
                         settings.requestTimeoutSec, arabicMode, request.text, forceLocal,
                     )
                 },
@@ -448,6 +452,7 @@ class TranslationCoordinator @Inject constructor(
         val request: QueuedRequest,
         val generation: Long,
         val contextLines: List<String>,
+        val contextPairs: List<DialogueContextLine>,
         val cacheContext: CacheContext,
     )
 
@@ -482,7 +487,8 @@ class TranslationCoordinator @Inject constructor(
                 TranslationSessionBus.currentGeneration()
             }
             if (isStale(generation)) continue
-            val contextLines = contextMemory.select(request.text, settings.contextLines, MAX_CONTEXT_CHARS, sourceOf(request.subtitleId))
+            val contextEntries = contextMemory.selectEntries(request.text, settings.contextLines, MAX_CONTEXT_CHARS, sourceOf(request.subtitleId))
+            val contextLines = contextEntries.map { it.original }
             val cacheContext = cacheContextFor(settings, arabicMode, plannedEngine, contextLines)
             val hit = if (settings.cacheEnabled) cache.get(request.text, cacheContext) else null
             if (hit != null) {
@@ -498,7 +504,7 @@ class TranslationCoordinator @Inject constructor(
                 }
                 lastOutcome = ProcessorOutcome(hit.engineId, isLocalFallback(settings.aiMode, hit.engineId))
             } else {
-                pending.add(Prepared(queued, request, generation, contextLines, cacheContext))
+                pending.add(Prepared(queued, request, generation, contextLines, contextPairsOf(contextEntries), cacheContext))
             }
         }
         if (pending.isEmpty()) return BatchResult(lastOutcome ?: ProcessorOutcome("skipped-stale", false))
@@ -566,6 +572,7 @@ class TranslationCoordinator @Inject constructor(
             TranslationRequest(
                 text = item.request.text,
                 contextLines = item.contextLines,
+                contextPairs = item.contextPairs,
                 characterNames = SpeakerNameExtractor.forRequest(item.contextLines, item.request.text),
                 glossary = mergedGlossary(item.request.text, arabicMode, settings),
                 arabicMode = arabicMode,
@@ -736,6 +743,9 @@ class TranslationCoordinator @Inject constructor(
         return context.copy(
             plannedEngineId = base,
             modelVersion = installedVersionFor(base),
+            // A local fallback answer was produced under the local prompt,
+            // not the online one it was planned under.
+            promptVersion = promptVersionForEngine(base, context.arabicMode),
         )
     }
 
@@ -748,7 +758,7 @@ class TranslationCoordinator @Inject constructor(
         aiMode = settings.aiMode,
         plannedEngineId = plannedEngine,
         arabicMode = arabicMode,
-        promptVersion = ArabicStylePrompt.promptVersionFor(arabicMode),
+        promptVersion = promptVersionForEngine(plannedEngine, arabicMode),
         promptModulesVersion = PromptComposer.MODULES_VERSION,
         contextSignature = CacheContext.signatureOf(contextLines),
         modelVersion = installedVersionFor(plannedEngine),
@@ -856,6 +866,34 @@ class TranslationCoordinator @Inject constructor(
      * own pinned terms: a user term WINS over the bundled rendering of the
      * same source term, because a name the user pinned is a promise.
      */
+    /** Context entries as prompt pairs; speaker only from an explicit label. */
+    private fun contextPairsOf(
+        entries: List<com.gamelingo.mobile.core.context.ContextMemory.ContextEntry>,
+    ): List<DialogueContextLine> = entries.map { entry ->
+        DialogueContextLine(
+            original = entry.original,
+            translated = entry.translated,
+            speaker = SpeakerNameExtractor.speakerOf(entry.original),
+        )
+    }
+
+    /**
+     * The prompt version that actually produced (or will produce) a result:
+     * the local model's own prompt shape for the local engine, the cloud
+     * mandate otherwise. Keying both under one version would serve stale
+     * literal local output after a local prompt upgrade.
+     */
+    private fun promptVersionForEngine(
+        engineId: String,
+        mode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,
+    ): Int = if (baseEngineId(engineId) ==
+        com.gamelingo.mobile.translate.local.TranslateGemmaEngine.ENGINE_ID
+    ) {
+        LocalPrompts.VERSION
+    } else {
+        ArabicStylePrompt.promptVersionFor(mode)
+    }
+
     private fun mergedGlossary(
         text: String,
         mode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,

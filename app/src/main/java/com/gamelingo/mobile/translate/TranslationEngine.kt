@@ -1,10 +1,28 @@
 package com.gamelingo.mobile.translate
 
+/**
+ * One previous dialogue line with the translation already shown for it and
+ * its explicitly labelled speaker, when known. Richer than a bare original:
+ * prompt-capable engines match names, pronouns and register against what
+ * the player just read instead of re-deciding them every line.
+ */
+data class DialogueContextLine(
+    val original: String,
+    val translated: String? = null,
+    val speaker: String? = null,
+)
+
 /** One line of subtitle text plus the surrounding dialogue context. */
 data class TranslationRequest(
     val text: String,
     /** Previous original lines, oldest first. Kept short: never the whole dialogue. */
     val contextLines: List<String> = emptyList(),
+    /**
+     * The same context as [contextLines] with translations and speakers.
+     * Prompt-capable local engines prefer this; engines that only read
+     * [contextLines] are unaffected.
+     */
+    val contextPairs: List<DialogueContextLine> = emptyList(),
     /**
      * Speaker names explicitly labelled in the context/current line
      * ("Niko: ..."), extracted by [SpeakerNameExtractor]; empty when no line
