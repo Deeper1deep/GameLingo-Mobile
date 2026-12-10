@@ -541,6 +541,15 @@ class TranslationWorker(
                                 activeRequestId = null,
                                 cooldownUntilMillis = now() + coolMs,
                             )
+                        } else if (status.state == RequestState.RATE_LIMITED) {
+                            // Cooldown ended but our own minute budget is
+                            // still full: waiting for budget is queueing,
+                            // not a provider rate limit.
+                            updateStatus(
+                                RequestState.QUEUED,
+                                activeRequestId = null,
+                                cooldownUntilMillis = -1L,
+                            )
                         }
                         forcedWaitSlice(
                             if (coolMs > 0L) minOf(coolMs, WAIT_SLICE_MS) else WAIT_SLICE_MS,
@@ -557,6 +566,18 @@ class TranslationWorker(
                     if (online && recentOnlineRequests() >= softRequestsPerMinute) {
                         delay(coalesceWindowMs)
                         lastProgressAtMillis = now()
+                    }
+                    // Parked lines are older than this one. If their
+                    // provider wait has ended, return them to the front
+                    // BEFORE forming a batch; otherwise this consumer,
+                    // which woke at cooldown end, sends the newer lines
+                    // first and the parked line trails as a single request
+                    // after the unpark slack.
+                    val hasParked = synchronized(queueLock) { parked.isNotEmpty() }
+                    if (online && hasParked && cooldownRemainingMs() == 0L) {
+                        synchronized(queueLock) { queue.addFirst(request) }
+                        unpark()
+                        continue
                     }
                     val batch = takeBatch(request)
                     if (batch.size >= 2) {

@@ -12,9 +12,11 @@ import com.gamelingo.mobile.translate.local.LocalModelManager
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.OkHttpClient
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -62,6 +64,19 @@ class CorruptOutputPipelineTest {
         return condition()
     }
 
+    private var coordinator: TranslationCoordinator? = null
+
+    @Before fun resetGate() {
+        OnlineRequestGate.shared.resetForTest()
+        OnlineRequestGate.shared.jitter = { 0L }
+    }
+
+    @After fun stop() {
+        coordinator?.shutdownForTest()
+        TranslationSessionBus.onSessionStopped()
+        OnlineRequestGate.shared.resetForTest()
+    }
+
     private val loop = "انزل انزل انزل انزل انزل انزل"
 
     @Test
@@ -98,11 +113,15 @@ class CorruptOutputPipelineTest {
             dictionaryHolder = EgyptianDictionaryHolder(context),
             understandingHolder = com.gamelingo.mobile.core.understanding.EnglishUnderstandingHolder(context),
         )
+        this.coordinator = coordinator
         TranslationSessionBus.dismissError()
         TranslationSessionBus.onSessionStopped()
         TranslationSessionBus.onSessionStarted()
         coordinator.start()
-        Thread.sleep(800)
+        assertTrue(
+            "coordinator never subscribed to OCR lines",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value > 0 },
+        )
 
         // Line A stays corrupt: exactly one retry, then nothing shown, cached or saved.
         TranslationSessionBus.onNewLine("Watch out behind the truck", System.currentTimeMillis())
@@ -126,7 +145,5 @@ class CorruptOutputPipelineTest {
         assertTrue(outcomes.contains("rejected") && outcomes.contains("accepted"))
         val exported = com.gamelingo.mobile.core.diagnostics.PipelineTrace.export()
         assertTrue("trace leaked subtitle text", !exported.contains("truck") && !exported.contains(clean))
-        TranslationSessionBus.onSessionStopped()
-        coordinator.shutdownForTest()
     }
 }

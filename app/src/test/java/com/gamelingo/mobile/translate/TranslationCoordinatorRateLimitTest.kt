@@ -153,7 +153,10 @@ class TranslationCoordinatorRateLimitTest {
         TranslationSessionBus.onSessionStarted()
         coordinator.start()
         this.coordinator = coordinator
-        Thread.sleep(800)
+        assertTrue(
+            "coordinator never subscribed to OCR lines",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value > 0 },
+        )
         return coordinator
     }
 

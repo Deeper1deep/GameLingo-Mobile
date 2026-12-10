@@ -12,10 +12,12 @@ import com.gamelingo.mobile.translate.local.LocalModelManager
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.OkHttpClient
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -59,6 +61,19 @@ class TranslationCoordinatorGeometryTest {
         return condition()
     }
 
+    private var coordinator: TranslationCoordinator? = null
+
+    @Before fun resetGate() {
+        OnlineRequestGate.shared.resetForTest()
+        OnlineRequestGate.shared.jitter = { 0L }
+    }
+
+    @After fun stop() {
+        coordinator?.shutdownForTest()
+        TranslationSessionBus.onSessionStopped()
+        OnlineRequestGate.shared.resetForTest()
+    }
+
     @Test
     fun `a translation finishing after a rotation is never shown and the next line still translates`() {
         val context = ApplicationProvider.getApplicationContext<android.app.Application>()
@@ -88,12 +103,15 @@ class TranslationCoordinatorGeometryTest {
             understandingHolder = com.gamelingo.mobile.core.understanding.EnglishUnderstandingHolder(context),
         )
 
+        this.coordinator = coordinator
         TranslationSessionBus.dismissError()
         TranslationSessionBus.onSessionStopped()
         TranslationSessionBus.onSessionStarted()
         coordinator.start()
-        // The coordinator subscribes to the (non-replaying) line stream asynchronously.
-        Thread.sleep(800)
+        assertTrue(
+            "coordinator never subscribed to OCR lines",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value > 0 },
+        )
 
         TranslationSessionBus.onNewLine("Get in the car now", System.currentTimeMillis())
         assertTrue("engine never started the first request", waitUntil { engine.started.get() >= 1 })
@@ -112,7 +130,5 @@ class TranslationCoordinatorGeometryTest {
         val shown = TranslationSessionBus.translatedLine.value!!
         assertNotNull(shown)
         assertEquals("They are coming for us", shown.original)
-        TranslationSessionBus.onSessionStopped()
-        coordinator.shutdownForTest()
     }
 }

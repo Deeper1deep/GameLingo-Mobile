@@ -1,5 +1,6 @@
 package com.gamelingo.mobile.core.session
 
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
@@ -9,6 +10,11 @@ class EngineWarmupBusTest {
     @Before
     fun resetBus() {
         TranslationSessionBus.dismissError()
+        TranslationSessionBus.onSessionStopped()
+    }
+
+    @After
+    fun stopBus() {
         TranslationSessionBus.onSessionStopped()
     }
 

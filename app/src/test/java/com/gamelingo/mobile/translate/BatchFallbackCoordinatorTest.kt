@@ -153,7 +153,8 @@ class BatchFallbackCoordinatorTest {
     private fun driveBatch(online: ScriptedOnline, first: String, second: String, third: String) {
         TranslationSessionBus.onNewLine(first, System.currentTimeMillis())
         // Wait for the expected state, not a fixed delay: the first line's
-        // single request is in flight (600ms latency), so the next two
+        // single request is in flight (2s latency, well past the
+        // 500ms coalesce window), so the next two
         // queue behind it and form one batch.
         assertTrue(
             "first line never reached the online engine",
@@ -166,7 +167,7 @@ class BatchFallbackCoordinatorTest {
     @Test
     fun `a failed online batch falls back locally per line and never re-asks gemini`() {
         val online = ScriptedOnline().also {
-            it.singleLatencyMs = 600
+            it.singleLatencyMs = 2_000
             it.batchFailure = ProviderUnavailableException("503")
         }
         val local = ScriptedLocal()
@@ -176,6 +177,10 @@ class BatchFallbackCoordinatorTest {
         assertTrue(
             "batch lines never answered locally",
             waitUntil { TranslationSessionBus.translatedLine.value?.original == "Third line here" },
+        )
+        assertTrue(
+            "both batch lines were not answered locally",
+            waitUntil { local.calls.get() == 2 },
         )
         Thread.sleep(500)
         assertEquals("محلي: Third line here", TranslationSessionBus.translatedLine.value?.translated)
@@ -191,7 +196,7 @@ class BatchFallbackCoordinatorTest {
     @Test
     fun `advisory findings and local corrections are accepted without another request`() {
         val online = ScriptedOnline().also {
-            it.singleLatencyMs = 600
+            it.singleLatencyMs = 2_000
             // NUMBER_LOST on the first, a dropped question mark (locally
             // corrected) on the second: neither may cost a redo request.
             it.batchAnswers = listOf("استنى ثواني", "إنت جاهز")
