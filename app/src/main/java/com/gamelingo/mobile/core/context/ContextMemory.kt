@@ -29,6 +29,9 @@ class ContextMemory(
         val dialect: String? = null,
     ) {
         val isQuestion: Boolean get() = line.trimEnd().endsWith("?")
+
+        fun toContextEntry(lineOverride: String = line): ContextEntry =
+            ContextEntry(lineOverride, translated, subtitleId, dialect, atMillis, source, isQuestion)
     }
 
     /** Public, read-only view of one remembered dialogue entry. Speaker is not recorded (no recogniser). */
@@ -116,10 +119,21 @@ class ContextMemory(
      * - Menu text and mission objectives never count as dialogue context.
      */
     @Synchronized
-    fun select(current: String, maxLines: Int, maxChars: Int, currentSource: Source = Source.UNKNOWN): List<String> {
+    fun select(current: String, maxLines: Int, maxChars: Int, currentSource: Source = Source.UNKNOWN): List<String> =
+        selectEntries(current, maxLines, maxChars, currentSource).map { it.original }
+
+    /**
+     * Same selection as [select], but each picked line keeps the translation
+     * already shown for it, so prompt-capable engines can match names,
+     * pronouns and register against the previous rendering. The character
+     * budget still counts originals only, exactly as [select] always has;
+     * prompt builders cap the rendered block themselves.
+     */
+    @Synchronized
+    fun selectEntries(current: String, maxLines: Int, maxChars: Int, currentSource: Source = Source.UNKNOWN): List<ContextEntry> {
         if (maxLines <= 0 || maxChars <= 0) return emptyList()
         val currentWords = contentWords(current)
-        val picked = ArrayDeque<String>()
+        val picked = ArrayDeque<ContextEntry>()
         var used = 0
         var distance = 0
         for (entry in entries.reversed()) {
@@ -142,10 +156,13 @@ class ContextMemory(
             val cost = entry.line.length
             if (used + cost > maxChars) {
                 // The newest line is kept even when it alone exceeds the budget, trimmed.
-                if (picked.isEmpty()) { picked.addFirst(entry.line.take(maxChars)); used = maxChars }
+                if (picked.isEmpty()) {
+                    picked.addFirst(entry.toContextEntry(lineOverride = entry.line.take(maxChars)))
+                    used = maxChars
+                }
                 break
             }
-            picked.addFirst(entry.line)
+            picked.addFirst(entry.toContextEntry())
             used += cost
         }
         return picked.toList()

@@ -1,0 +1,431 @@
+package com.gamelingo.mobile.translate.local
+
+import com.gamelingo.mobile.core.quality.TranslationQualityGate
+import com.gamelingo.mobile.core.translation.LineClassifier
+import com.gamelingo.mobile.core.translation.LineKind
+import com.gamelingo.mobile.data.settings.ArabicTranslationMode
+import com.gamelingo.mobile.translate.TranslationRequest
+
+/**
+ * Phase-3 local-translation quality layer for the promptable on-device model
+ * (TranslateGemma 4B). Everything here is pure and unit-testable: prompt
+ * construction, sampling presets, output checks and the benchmark scoring.
+ * None of it touches the ~2 GB model file, so no re-download is ever needed;
+ * the improvements ship inside the app update.
+ *
+ * Diagnosis this addresses: the old prompt was instructions only (no
+ * examples), temperature 0.2 (near-greedy, literal), glossary hints were
+ * dumped unsorted, and context was English-only without the translations
+ * already produced or the speaker.
+ */
+
+/**
+ * Sampling presets, A/B-ready. [DEFAULT] is the justified starting point:
+ * 0.2 was so conservative the model stayed with the safest literal wording;
+ * 0.45 with top-p 0.92 lets it pick natural Egyptian phrasing while top-k 40
+ * still fences off drift. [CONSERVATIVE] is the repair-retry setting (a
+ * failed check means "be more careful", not "be more creative").
+ * [CREATIVE] exists for on-device A/B against [LocalBenchmark]; the winner
+ * is chosen by benchmark numbers on a real device, not by taste.
+ */
+object LocalSampling {
+    data class Config(val topK: Int, val topP: Double, val temperature: Double, val label: String)
+
+    val CONSERVATIVE = Config(topK = 40, topP = 0.9, temperature = 0.2, label = "conservative-0.2")
+    val DEFAULT = Config(topK = 40, topP = 0.92, temperature = 0.45, label = "default-0.45")
+    val CREATIVE = Config(topK = 40, topP = 0.95, temperature = 0.65, label = "creative-0.65")
+
+    /** Every preset an on-device A/B run should compare, in order. */
+    val AB_PRESETS: List<Config> = listOf(CONSERVATIVE, DEFAULT, CREATIVE)
+}
+
+/** One style example: how this exact kind of line should land in Egyptian. */
+data class FewShotExample(val english: String, val egyptian: String, val category: Category) {
+    enum class Category { IDIOM, WARNING, THREAT, SARCASM, DIALOGUE, EMOTION, HUD, GAME, NEGATION }
+}
+
+/**
+ * Egyptian few-shot examples, selected per line instead of dumping all of
+ * them into every prompt: a HUD line pays for HUD examples, a threat for
+ * threat examples. Capped by count and characters so the prompt stays
+ * inside a sane on-device token budget (prefill cost is latency).
+ */
+object EgyptianFewShot {
+
+    const val MAX_EXAMPLES = 6
+    const val MAX_EXAMPLE_CHARS = 720
+
+    val EXAMPLES: List<FewShotExample> = listOf(
+        FewShotExample("You have got to be kidding me.", "إنت بتهزر أكيد.", FewShotExample.Category.IDIOM),
+        FewShotExample("Break a leg!", "بالتوفيق!", FewShotExample.Category.IDIOM),
+        FewShotExample("Cut it out!", "بطّل بقى!", FewShotExample.Category.IDIOM),
+        FewShotExample("Piece of cake.", "سهلة أوي.", FewShotExample.Category.IDIOM),
+        FewShotExample("Watch your back.", "خلّي بالك من ضهرك.", FewShotExample.Category.WARNING),
+        FewShotExample("Don't even think about it.", "ما تفكرش حتى.", FewShotExample.Category.WARNING),
+        FewShotExample("I'll make you pay for this.", "هخليك تدفع تمن اللي عملته.", FewShotExample.Category.THREAT),
+        FewShotExample("I swear, if you die on me…", "وحياة ربنا لو متّ عليّا…", FewShotExample.Category.EMOTION),
+        FewShotExample("Great. Just great.", "جميل… جميل أوي.", FewShotExample.Category.SARCASM),
+        FewShotExample("It's not my fault!", "مش ذنبي أنا!", FewShotExample.Category.EMOTION),
+        FewShotExample("Hold on a second.", "استنى ثانية واحدة.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("We need to get out of here, now!", "لازم نطلع من هنا، دلوقتي!", FewShotExample.Category.DIALOGUE),
+        FewShotExample("I knew it.", "كنت عارف.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("What the hell happened here?", "إيه اللي حصل هنا ده؟!", FewShotExample.Category.EMOTION),
+        FewShotExample("Trust me on this one.", "صدقني في دي.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("We're running out of time.", "الوقت بيخلص مننا.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("Long time no see, old friend.", "من زمان ما شفتكش يا صاحبي.", FewShotExample.Category.EMOTION),
+        FewShotExample("I don't know.", "معرفش.", FewShotExample.Category.NEGATION),
+        FewShotExample("I can't do this anymore.", "مش قادر أكمل كده.", FewShotExample.Category.NEGATION),
+        FewShotExample("Niko, we have 3 minutes.", "نيكو، قدامنا 3 دقايق.", FewShotExample.Category.DIALOGUE),
+        FewShotExample("Level up!", "مستواك علي!", FewShotExample.Category.GAME),
+        FewShotExample("You found a rare item.", "لقيت حاجة نادرة.", FewShotExample.Category.GAME),
+        FewShotExample("Press X to open the door.", "دوس X عشان تفتح الباب.", FewShotExample.Category.HUD),
+        FewShotExample("Your health is low.", "صحتك قليلة.", FewShotExample.Category.HUD),
+        FewShotExample("Save your progress?", "تحفظ تقدمك؟", FewShotExample.Category.HUD),
+        FewShotExample("The boss is weak to fire.", "الزعيم ضعيف قدام النار.", FewShotExample.Category.GAME),
+    )
+
+    private val THREAT_WORDS = Regex(
+        """\b(kill|die|dead|pay for|destroy|revenge|regret|shoot|stab)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val WARNING_WORDS = Regex(
+        """\b(watch out|careful|behind you|don't|do not|stop|wait|danger|trap)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    // Contractions spelled out: a bare "n't" alternative can never match
+    // after a word character ("don't"), so it must not stand alone here.
+    private val NEGATION_WORDS = Regex(
+        """\b(not|never|no|nothing|nobody|nowhere|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|ain't)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val GAME_WORDS = Regex(
+        """\b(health|mana|stamina|quest|boss|loot|inventory|skill|upgrade|checkpoint|respawn|level|damage|shield|potion|objective|save|press|button)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * The examples for one line, most relevant first. Egyptian mode only:
+     * MSA output must never be steered by colloquial examples. Two core
+     * dialogue examples always ride along so register is anchored even when
+     * no signal fires.
+     */
+    fun select(text: String, mode: ArabicTranslationMode): List<FewShotExample> {
+        if (mode != ArabicTranslationMode.EGYPTIAN_ARABIC) return emptyList()
+        val wanted = LinkedHashSet<FewShotExample.Category>()
+        when (LineClassifier.classify(text)) {
+            LineKind.UI_MESSAGE -> wanted += FewShotExample.Category.HUD
+            LineKind.OBJECTIVE -> wanted += FewShotExample.Category.GAME
+            else -> Unit
+        }
+        if (GAME_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.GAME
+        if (THREAT_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.THREAT
+        if (WARNING_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.WARNING
+        if (NEGATION_WORDS.containsMatchIn(text)) wanted += FewShotExample.Category.NEGATION
+        wanted += FewShotExample.Category.IDIOM
+        wanted += FewShotExample.Category.DIALOGUE
+        wanted += FewShotExample.Category.EMOTION
+
+        val picked = ArrayList<FewShotExample>()
+        var chars = 0
+        for (category in wanted) {
+            for (example in EXAMPLES) {
+                if (example.category != category || example in picked) continue
+                val cost = example.english.length + example.egyptian.length
+                if (picked.size >= MAX_EXAMPLES || chars + cost > MAX_EXAMPLE_CHARS) break
+                picked += example
+                chars += cost
+            }
+            if (picked.size >= MAX_EXAMPLES) break
+        }
+        return picked
+    }
+}
+
+/**
+ * Builds the user-turn prompt for the local model. Order matters for a 4B
+ * model: style examples first (register anchor), then term hints, character
+ * names, dialogue context with its translations, meaning hints, and finally
+ * the exact guard marker with the line itself. Every untrusted field is
+ * flattened to one line so screen text cannot forge a new prompt section or
+ * a fake "Translate this line:" marker.
+ */
+object LocalPromptBuilder {
+
+    const val MAX_GLOSSARY_HINTS = 12
+    const val MAX_CONTEXT_PAIRS = 3
+    const val MAX_CONTEXT_CHARS = 900
+
+    /** Rough prefill estimate for budget tests; Arabic tokenizes denser. */
+    fun approxTokens(prompt: String): Int = (prompt.length + 2) / 3
+
+    fun build(request: TranslationRequest, repairHint: String = ""): String {
+        val sb = StringBuilder()
+        val target = when (request.arabicMode) {
+            ArabicTranslationMode.EGYPTIAN_ARABIC -> "Egyptian Arabic"
+            ArabicTranslationMode.MODERN_STANDARD_ARABIC -> "Modern Standard Arabic"
+        }
+        sb.append("Target: ").append(target).append('\n')
+
+        val examples = EgyptianFewShot.select(request.text, request.arabicMode)
+        if (examples.isNotEmpty()) {
+            sb.append("Style examples (same register and tone, not to translate):\n")
+            examples.forEach {
+                sb.append("- ").append(it.english).append(" => ").append(it.egyptian).append('\n')
+            }
+        }
+
+        if (request.glossary.isNotEmpty()) {
+            // Longest terms first: "side quest" must win its hint slot over
+            // "quest" when the cap bites. Hints are pre-translation guidance
+            // (the model phrases around them), not post-replacement.
+            val hints = request.glossary.entries
+                .sortedByDescending { it.key.length }
+                .take(MAX_GLOSSARY_HINTS)
+            sb.append("Term hints (prefer these renderings): ")
+            hints.joinTo(sb, "; ") { "${flatten(it.key)} = ${flatten(it.value)}" }
+            sb.append('\n')
+        }
+
+        if (request.characterNames.isNotEmpty()) {
+            sb.append("Characters (keep names consistent, transliterated): ")
+            request.characterNames.take(8).joinTo(sb, ", ") { flatten(it) }
+            sb.append('\n')
+        }
+
+        val context = contextBlock(request)
+        if (context.isNotEmpty()) sb.append(context)
+
+        if (request.understandingHints.isNotBlank()) {
+            sb.append(flatten(request.understandingHints)).append('\n')
+        }
+        if (repairHint.isNotBlank()) {
+            sb.append("Correction needed: ").append(flatten(repairHint)).append('\n')
+        }
+        sb.append("Translate this line:\n").append(request.text)
+        return sb.toString()
+    }
+
+    /**
+     * Previous dialogue WITH the translations already shown, so pronouns,
+     * names and register stay consistent with what the player just read.
+     * Falls back to English-only context lines when pairs are unavailable.
+     */
+    private fun contextBlock(request: TranslationRequest): String {
+        val pairs = request.contextPairs.takeLast(MAX_CONTEXT_PAIRS)
+        if (pairs.isEmpty()) {
+            if (request.contextLines.isEmpty()) return ""
+            val sb = StringBuilder("Previous lines (context only, do not translate):\n")
+            request.contextLines.takeLast(MAX_CONTEXT_PAIRS).forEach {
+                sb.append("- ").append(flatten(it)).append('\n')
+            }
+            return sb.toString()
+        }
+        val sb = StringBuilder(
+            "Previous dialogue (context only, do not translate; match its names, pronouns and register):\n",
+        )
+        var used = 0
+        for (pair in pairs) {
+            val speaker = pair.speaker?.let { "[${flatten(it)}] " } ?: ""
+            val line = if (pair.translated.isNullOrBlank()) {
+                "- $speaker${flatten(pair.original)}\n"
+            } else {
+                "- $speaker${flatten(pair.original)} => ${flatten(pair.translated)}\n"
+            }
+            if (used + line.length > MAX_CONTEXT_CHARS && used > 0) break
+            sb.append(line)
+            used += line.length
+        }
+        return sb.toString()
+    }
+
+    /** One line, no forged sections: collapse all whitespace runs. */
+    internal fun flatten(text: String): String =
+        text.replace(Regex("\\s+"), " ").trim()
+}
+
+/**
+ * Local-output checks beyond the shared quality gate: name preservation,
+ * glossary-hint uptake and MSA-register drift in Egyptian mode. Severe
+ * issues justify exactly ONE repair retry (conservative sampling + an
+ * explicit correction hint); advisory issues never loop.
+ */
+object LocalQualityCheck {
+
+    enum class Issue {
+        NEGATION_LOST, NUMBER_LOST, NAME_LOST, GLOSSARY_MISSED, MSA_REGISTER, EMPTY, UNTRANSLATED,
+    }
+
+    data class Result(val issues: Set<Issue>) {
+        /** Issues worth one repair retry; the rest are advisory only. */
+        val severe: Set<Issue> get() = issues.intersect(SEVERE)
+        val retryWorthwhile: Boolean get() = severe.isNotEmpty()
+    }
+
+    private val SEVERE = setOf(
+        LocalQualityCheck.Issue.NEGATION_LOST, LocalQualityCheck.Issue.NUMBER_LOST, Issue.EMPTY, Issue.UNTRANSLATED, LocalQualityCheck.Issue.MSA_REGISTER,
+    )
+
+    // Stiff MSA function words that mark a literal/fusha rendering when no
+    // Egyptian marker balances them.
+    private val MSA_MARKERS = Regex(
+        """(?<![\p{IsArabic}])(سوف|لقد|إنّ|إن|أنّ|لدى|لديه|لديها|حيث|إذ|لذا|لذلك|إذن|أيضًا|ايضا|جدًا|جدا|الآن|الان|هنا|هناك|ماذا|لماذا|كيف|متى|أين|اين|هذا|هذه|ذلك|تلك|الذي|التي)(?![\p{IsArabic}])""",
+    )
+    private val EGYPTIAN_MARKERS = Regex(
+        """(?<![\p{IsArabic}])(مش|ده|دي|دول|دلوقتي|عايز|عايزة|إيه|ايه|ازاي|إزاي|كده|اللي|فين|علشان|عشان|كمان|برضه|لسه|أوي|اوي|خالص|بقى|يعني|طيب|خلاص)(?![\p{IsArabic}])""",
+    )
+    private val EGYPTIAN_GLUED = Regex("""(?<![\p{IsArabic}])م[اأ]?\p{IsArabic}{2,6}ش(?![\p{IsArabic}])""")
+
+    fun check(request: TranslationRequest, output: String): Result {
+        val issues = LinkedHashSet<Issue>()
+        val gate = TranslationQualityGate.inspect(request.text, output, request.arabicMode)
+        if (TranslationQualityGate.Issue.NEGATION_LOST in gate.issues) issues += LocalQualityCheck.Issue.NEGATION_LOST
+        if (TranslationQualityGate.Issue.NUMBER_LOST in gate.issues) issues += LocalQualityCheck.Issue.NUMBER_LOST
+        if (TranslationQualityGate.Issue.EMPTY in gate.issues) issues += Issue.EMPTY
+        if (TranslationQualityGate.Issue.UNTRANSLATED in gate.issues) issues += Issue.UNTRANSLATED
+
+        // A named character must survive: either the Latin name itself or
+        // its established glossary rendering appears in the output.
+        for (name in request.characterNames) {
+            if (!request.text.contains(name, ignoreCase = true)) continue
+            val rendering = request.glossary.entries
+                .firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+            val kept = output.contains(name, ignoreCase = true) ||
+                (rendering != null && output.contains(rendering))
+            if (!kept) issues += Issue.NAME_LOST
+        }
+
+        // Glossary uptake is advisory: a natural synonym can be better than
+        // the hint, so a miss alone never triggers a retry.
+        val missed = request.glossary.values.any { rendering ->
+            rendering.isNotBlank() && !output.contains(rendering)
+        }
+        if (missed && request.glossary.isNotEmpty()) issues += Issue.GLOSSARY_MISSED
+
+        // Egyptian mode drifting into stiff MSA is the user's core complaint:
+        // several MSA markers and not one Egyptian marker on a real sentence.
+        if (request.arabicMode == ArabicTranslationMode.EGYPTIAN_ARABIC &&
+            output.trim().split(Regex("\\s+")).size >= 4
+        ) {
+            val msaCount = MSA_MARKERS.findAll(output).count()
+            val egyCount = EGYPTIAN_MARKERS.findAll(output).count() +
+                EGYPTIAN_GLUED.findAll(output).count()
+            if (msaCount >= 2 && egyCount == 0) issues += LocalQualityCheck.Issue.MSA_REGISTER
+        }
+        return Result(issues)
+    }
+
+    /** The explicit correction handed to the single repair retry. */
+    fun repairHint(result: Result): String = result.severe.joinToString("; ") { issue ->
+        when (issue) {
+            LocalQualityCheck.Issue.NEGATION_LOST -> "the source negates, keep the negation (مش / ما...ش)"
+            LocalQualityCheck.Issue.NUMBER_LOST -> "keep every number from the source unchanged"
+            Issue.EMPTY -> "output the translation, never an empty answer"
+            Issue.UNTRANSLATED -> "translate into Arabic, do not repeat the English"
+            LocalQualityCheck.Issue.MSA_REGISTER ->
+                "use natural spoken Egyptian (عامية مصرية), not formal MSA wording"
+            else -> ""
+        }
+    }
+}
+
+/**
+ * Literal-translation benchmark: fixed lines with a reference Egyptian
+ * rendering, must-keep tokens (names/numbers/buttons), glossary
+ * expectations and literal-trap words that must NOT appear. Scoring is
+ * pure, so CI measures the harness itself; scoring real model output
+ * happens on a device (the model cannot run in CI) and is reported as
+ * before/after pass rates per sampling preset.
+ */
+object LocalBenchmark {
+
+    data class Case(
+        val source: String,
+        val reference: String,
+        val category: String,
+        val mustKeep: List<String> = emptyList(),
+        val glossary: Map<String, String> = emptyMap(),
+        val forbidden: List<String> = emptyList(),
+        val expectNegation: Boolean = false,
+    )
+
+    data class CaseScore(
+        val case: Case,
+        val checks: Map<String, Boolean>,
+    ) {
+        val passed: Boolean get() = checks.values.all { it }
+    }
+
+    data class Report(val scores: List<CaseScore>) {
+        val total: Int get() = scores.size
+        val passed: Int get() = scores.count { it.passed }
+        val passRate: Double get() = if (total == 0) 0.0 else passed.toDouble() / total
+        fun byCategory(): Map<String, Double> = scores.groupBy { it.case.category }
+            .mapValues { (_, list) -> list.count { it.passed }.toDouble() / list.size }
+    }
+
+    val CASES: List<Case> = listOf(
+        Case("Break a leg!", "بالتوفيق!", "idiom", forbidden = listOf("اكسر")),
+        Case("It's raining cats and dogs.", "الدنيا بتمطر جامد أوي.", "idiom", forbidden = listOf("قطط", "كلاب")),
+        Case("Cut it out!", "بطّل بقى!", "idiom", forbidden = listOf("اقطع")),
+        Case("I'm all ears.", "سامعك، قول.", "idiom", forbidden = listOf("ودان", "آذان")),
+        Case("Piece of cake.", "سهلة أوي.", "idiom", forbidden = listOf("كيك", "كعكة")),
+        Case("The coast is clear.", "الطريق أمان، مفيش حد.", "idiom", expectNegation = true),
+        Case("Don't chicken out.", "ما تجبنش.", "idiom", forbidden = listOf("فرخة", "دجاجة"), expectNegation = true),
+        Case("You have got to be kidding me.", "إنت بتهزر أكيد.", "idiom"),
+        Case("Great. Just great.", "جميل… جميل أوي.", "sarcasm"),
+        Case("Oh, perfect. Another locked door.", "رائع… باب مقفول تاني.", "sarcasm"),
+        Case("I'll make you pay for this.", "هخليك تدفع تمن اللي عملته.", "threat"),
+        Case("You won't get away with this.", "مش هتفلت منها.", "threat", expectNegation = true),
+        Case("Watch your back.", "خلّي بالك من ضهرك.", "warning"),
+        Case("Don't even think about it.", "ما تفكرش حتى.", "warning", expectNegation = true),
+        Case("It's not my fault!", "مش ذنبي أنا!", "emotion", expectNegation = true),
+        Case("I swear, if you die on me…", "وحياة ربنا لو متّ عليّا…", "emotion"),
+        Case("Long time no see, old friend.", "من زمان ما شفتكش يا صاحبي.", "emotion", expectNegation = true),
+        Case("I don't know where he went.", "معرفش راح فين.", "negation", expectNegation = true),
+        Case("I can't carry any more.", "مش قادر أشيل أكتر من كده.", "negation", expectNegation = true),
+        Case("Nobody saw anything.", "محدش شاف حاجة.", "negation", expectNegation = true),
+        Case("Niko, we have 3 minutes.", "نيكو، قدامنا 3 دقايق.", "names-numbers", mustKeep = listOf("3")),
+        Case("Take 250 dollars and leave.", "خد 250 دولار وامشي.", "names-numbers", mustKeep = listOf("250")),
+        Case("Press X to open the door.", "دوس X عشان تفتح الباب.", "hud", mustKeep = listOf("X")),
+        Case("Your health is low.", "صحتك قليلة.", "hud", glossary = mapOf("health" to "صحتك")),
+        Case("Save your progress?", "تحفظ تقدمك؟", "hud"),
+        Case("Level up!", "مستواك علي!", "game"),
+        Case("The boss is weak to fire.", "الزعيم ضعيف قدام النار.", "game", glossary = mapOf("boss" to "الزعيم")),
+        Case("Complete the side quest first.", "خلّص المهمة الجانبية الأول.", "game", glossary = mapOf("side quest" to "المهمة الجانبية")),
+        Case("Your inventory is full.", "شنطتك مليانة.", "game"),
+        Case("Checkpoint reached.", "وصلت لنقطة الحفظ.", "game"),
+        Case("We need to get out of here, now!", "لازم نطلع من هنا، دلوقتي!", "dialogue"),
+        Case("Hold on a second.", "استنى ثانية واحدة.", "dialogue"),
+        Case("Trust me on this one.", "صدقني في دي.", "dialogue"),
+        Case("We're running out of time.", "الوقت بيخلص مننا.", "dialogue"),
+        Case("What the hell happened here?", "إيه اللي حصل هنا ده؟!", "dialogue"),
+        Case("He kicked the bucket last year.", "مات السنة اللي فاتت.", "idiom", forbidden = listOf("جردل", "دلو")),
+        Case("Let's hit the road.", "يلا نمشي.", "idiom", forbidden = listOf("نضرب الطريق")),
+        Case("She spilled the beans.", "قالت السر كله.", "idiom", forbidden = listOf("فول", "فاصوليا")),
+        Case("That costs an arm and a leg.", "ده غالي أوي.", "idiom", forbidden = listOf("دراع", "رجل")),
+        Case("Stay frosty.", "خليك صاحي ومركز.", "warning", forbidden = listOf("تلج", "متجمد")),
+    )
+
+    fun score(case: Case, output: String): CaseScore {
+        val request = TranslationRequest(
+            text = case.source,
+            glossary = case.glossary,
+            arabicMode = ArabicTranslationMode.EGYPTIAN_ARABIC,
+        )
+        val quality = LocalQualityCheck.check(request, output)
+        val checks = LinkedHashMap<String, Boolean>()
+        checks["non-empty"] = output.isNotBlank()
+        checks["no-literal-trap"] = case.forbidden.none { output.contains(it) }
+        checks["must-keep"] = case.mustKeep.all { output.contains(it) }
+        checks["glossary"] = case.glossary.values.all { output.contains(it) }
+        checks["negation"] = !case.expectNegation || LocalQualityCheck.Issue.NEGATION_LOST !in quality.issues
+        checks["numbers"] = LocalQualityCheck.Issue.NUMBER_LOST !in quality.issues
+        checks["egyptian-register"] = LocalQualityCheck.Issue.MSA_REGISTER !in quality.issues
+        return CaseScore(case, checks)
+    }
+
+    /** Scores a full run: [outputs] keyed by source line. Missing = failed. */
+    fun scoreAll(outputs: Map<String, String>): Report =
+        Report(CASES.map { score(it, outputs[it.source] ?: "") })
+
+}
