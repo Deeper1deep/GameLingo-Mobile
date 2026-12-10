@@ -2,6 +2,7 @@ package com.gamelingo.mobile.translate
 
 import androidx.test.core.app.ApplicationProvider
 import com.gamelingo.mobile.core.session.TranslationSessionBus
+import com.gamelingo.mobile.data.local.HistoryWriteResult
 import com.gamelingo.mobile.data.local.TranslationHistoryDao
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.AppSettings
@@ -11,9 +12,11 @@ import com.gamelingo.mobile.translate.local.LocalModelManager
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.OkHttpClient
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -61,6 +64,25 @@ class CorruptOutputPipelineTest {
         return condition()
     }
 
+    private var coordinator: TranslationCoordinator? = null
+
+    @Before fun resetGate() {
+        OnlineRequestGate.shared.resetForTest()
+        OnlineRequestGate.shared.jitter = { 0L }
+    }
+
+    @After fun stop() {
+        coordinator?.shutdownForTest()
+        // The shared collector count must be back to zero, or the next
+        // test's subscription wait can pass on this test's collector.
+        assertTrue(
+            "OCR line collector leaked past shutdown",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value == 0 },
+        )
+        TranslationSessionBus.onSessionStopped()
+        OnlineRequestGate.shared.resetForTest()
+    }
+
     private val loop = "انزل انزل انزل انزل انزل انزل"
 
     @Test
@@ -78,8 +100,14 @@ class CorruptOutputPipelineTest {
         val dao = Proxy.newProxyInstance(
             TranslationHistoryDao::class.java.classLoader, arrayOf(TranslationHistoryDao::class.java),
         ) { _, method, _ ->
-            if (method.name == "insert") inserts.incrementAndGet()
-            if (method.returnType == java.lang.Long.TYPE) 1L else null
+            when (method.name) {
+                "insert" -> { inserts.incrementAndGet(); 1L }
+                "insertAndPrune", "insertUnlessRecentDuplicate" -> {
+                    inserts.incrementAndGet(); HistoryWriteResult(1L, 0)
+                }
+                "updateAndPrune", "prune", "deleteOlderThan", "deleteBeyondLimit" -> 0
+                else -> if (method.returnType == java.lang.Long.TYPE) 1L else null
+            }
         } as TranslationHistoryDao
         val cache = TranslationCache()
         val coordinator = TranslationCoordinator(
@@ -91,11 +119,15 @@ class CorruptOutputPipelineTest {
             dictionaryHolder = EgyptianDictionaryHolder(context),
             understandingHolder = com.gamelingo.mobile.core.understanding.EnglishUnderstandingHolder(context),
         )
+        this.coordinator = coordinator
         TranslationSessionBus.dismissError()
         TranslationSessionBus.onSessionStopped()
         TranslationSessionBus.onSessionStarted()
         coordinator.start()
-        Thread.sleep(800)
+        assertTrue(
+            "coordinator never subscribed to OCR lines",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value > 0 },
+        )
 
         // Line A stays corrupt: exactly one retry, then nothing shown, cached or saved.
         TranslationSessionBus.onNewLine("Watch out behind the truck", System.currentTimeMillis())
@@ -119,7 +151,5 @@ class CorruptOutputPipelineTest {
         assertTrue(outcomes.contains("rejected") && outcomes.contains("accepted"))
         val exported = com.gamelingo.mobile.core.diagnostics.PipelineTrace.export()
         assertTrue("trace leaked subtitle text", !exported.contains("truck") && !exported.contains(clean))
-        TranslationSessionBus.onSessionStopped()
-        coordinator.shutdownForTest()
     }
 }

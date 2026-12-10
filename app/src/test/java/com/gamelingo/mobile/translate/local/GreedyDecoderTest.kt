@@ -56,12 +56,22 @@ class GreedyDecoderTest {
     }
 
     @Test
-    fun `length budget caps runaway decodes`() {
+    fun `length budget without eos throws truncated instead of returning a cut result`() {
         val runner = ScriptedRunner(IntArray(500) { 11 }, eosId = 0)
+        val decoder = GreedyDecoder(runner, decoderStartId = 3, eosId = 0, maxOutputTokens = 10)
+        val thrown = runCatching { decoder.generate(intArrayOf(1)) }.exceptionOrNull()
+        assertTrue(thrown is GreedyDecoder.OutputTruncatedException)
+        assertEquals(10, (thrown as GreedyDecoder.OutputTruncatedException).partialTokens)
+        // 10 budget steps + 1 probe step that proves EOS was not next.
+        assertEquals(11, runner.decodeCalls)
+    }
+
+    @Test
+    fun `exactly budget tokens followed by eos is complete not truncated`() {
+        val runner = ScriptedRunner(IntArray(10) { 11 }, eosId = 0)
         val decoder = GreedyDecoder(runner, decoderStartId = 3, eosId = 0, maxOutputTokens = 10)
         val out = decoder.generate(intArrayOf(1))
         assertEquals(10, out.size)
-        assertEquals(10, runner.decodeCalls)
     }
 
     @Test

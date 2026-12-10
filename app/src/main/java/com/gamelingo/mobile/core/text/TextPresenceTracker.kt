@@ -139,12 +139,20 @@ class TextPresenceTracker(
     @Synchronized
     fun acceptTranslation(original: String): Boolean {
         if (activeText == null) return false
-        if (!sameLine(TextNormalizer.comparisonKey(original))) return false
+        // Strict: a result for a line whose numbers or negation changed is
+        // a result for a DIFFERENT line, however similar it looks.
+        if (!sameLine(TextNormalizer.comparisonKey(original), strictMeaning = true)) return false
         shown = true
         return true
     }
 
-    /** One OCR pass finished: [text] is what was read (blank when nothing). */
+    /**
+     * One OCR pass finished: [text] is what was READ (blank when nothing),
+     * not what a downstream scorer accepted. A scorer rejecting every block
+     * is not proof the text left the screen, so the caller passes the read
+     * text here even when nothing was selected for translation; only a read
+     * that no longer contains the tracked line counts as a miss.
+     */
     @Synchronized
     fun observe(text: String, nowMs: Long): Decision {
         updateCycle(nowMs)
@@ -240,9 +248,17 @@ class TextPresenceTracker(
         lastObservationAt = nowMs
     }
 
-    private fun sameLine(key: String): Boolean {
+    private fun sameLine(key: String, strictMeaning: Boolean = false): Boolean {
         if (activeKey.isEmpty() || key.isEmpty()) return false
-        if (TextSimilarity.similarity(key, activeKey) >= similarityThreshold) return true
+        if (TextSimilarity.similarity(key, activeKey) >= similarityThreshold) {
+            // For presence, a similar line with a changed number/negation is
+            // still text on screen (its replacement is on its way through
+            // the pipeline); clearing the old translation in the meantime
+            // would only flicker. For accepting a translation it is not
+            // the same line.
+            return !strictMeaning ||
+                !MeaningfulTextChange.numbersOrNegationChanged(activeKey, key)
+        }
         // OCR may read a longer or shorter slice of the same subtitle.
         val shorter = minOf(key.length, activeKey.length)
         return shorter >= MIN_CONTAINMENT_CHARS &&

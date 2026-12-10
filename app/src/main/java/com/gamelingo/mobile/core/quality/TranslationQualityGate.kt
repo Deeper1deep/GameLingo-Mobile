@@ -80,7 +80,15 @@ object TranslationQualityGate {
 
     // Arabic negation particles: standalone words, not substrings of other words.
     private val ARABIC_NEGATION = Regex(
-        """(?<![\p{IsArabic}])(لا|لم|لن|ليس|ليست|مش|بدون|دون|غير|مستحيل|أبدًا|ابدًا)(?![\p{IsArabic}])""",
+        """(?<![\p{IsArabic}])(لا|لم|لن|ليس|ليست|مش|مو|بدون|دون|غير|مستحيل|أبدًا|ابدًا|أبدا|ابدا)(?![\p{IsArabic}])""",
+    )
+
+    // Egyptian circumfix negation glued onto the verb: ما/م + verb + ش
+    // (معرفش، مقدرش، ماعرفش، مفيش، محدش، مجاش، ماينفعش...). The stem list is
+    // deliberately closed: a bare م...ش shape also matches ordinary words
+    // (مفتش، مدهش، منعش، ماشي) that negate nothing.
+    private val EGYPTIAN_GLUED_NEGATION = Regex(
+        """(?<![\p{IsArabic}])م(?:ا)?(?:عرف|قدر|فهم|شوف|شاف|سمع|نفع|حب|عايز|عاوز|في|حد|حصل|عمل|قال|راح|جا|خد|كتب|قرا|لعب|نام|قام|مشي|عاش|مات|شرب|اكل|أكل|فتح|قفل|وصل|رجع|طلع|نزل|دخل|خرج|وقف|قعد|ضحك|عيط|خاف|صدق|كذب|لقي|لاقي|يعرف|يقدر|يفهم|يشوف|يسمع|ينفع|يحب|يحصل|يعمل|يقول|يروح|يجي|ياخد|يكتب|يقرا|يلعب|ينام|يقوم|يمشي|يعيش|يموت|يشرب|ياكل|يأكل|يفتح|يقفل|يوصل|يرجع|يطلع|ينزل|يدخل|يخرج|يقف|يقعد|يضحك|يعيط|يخاف|يصدق|يكذب|يلاقي)ش(?![\p{IsArabic}])""",
     )
 
     // "ما" is both a negation particle and the question word ("ما الذي ..."),
@@ -89,6 +97,7 @@ object TranslationQualityGate {
 
     private fun hasArabicNegation(text: String): Boolean {
         if (ARABIC_NEGATION.containsMatchIn(text)) return true
+        if (EGYPTIAN_GLUED_NEGATION.containsMatchIn(text)) return true
         val trimmed = text.trim()
         val isMaQuestion = trimmed.startsWith("ما ") && (trimmed.endsWith("؟") || trimmed.endsWith("?"))
         return ARABIC_MA.containsMatchIn(text) && !isMaQuestion

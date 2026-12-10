@@ -35,6 +35,13 @@ data class QueuedRequest(
     val generation: Long = 0L,
     /** How many times this line was sent back to the queue after a provider rate limit. */
     val attempts: Int = 0,
+    /**
+     * Snapshot of the worker's forced-wait total (provider cooldown / request
+     * budget) when this line queued. Forced waiting after that point does
+     * not count against the line's queue age: the provider made it wait,
+     * the line did not go stale by choice.
+     */
+    val forcedWaitBaseMs: Long = 0L,
 )
 
 /** What a batch processor reports back to the worker. It never throws for a single bad line. */
@@ -116,6 +123,19 @@ class TranslationWorker(
      * (overflow, expired, failed, retries, stopped), so no captured sentence is silently discarded.
      */
     private val onLost: (QueuedRequest, String) -> Unit = { _, _ -> },
+    /**
+     * True when this line would actually go to the online engine (not LOCAL,
+     * not an AUTO on-device answer, not a cache hit). Cooldown, budget and
+     * coalesce waits apply only to those lines; everything else passes at
+     * once even while the provider is cooling down.
+     */
+    private val goesOnline: suspend (QueuedRequest) -> Boolean = { true },
+    /**
+     * The user's per-request timeout, when known (0 = unknown): the watchdog
+     * derives its stall deadline from the work actually in flight instead of
+     * a fixed guess that can kill a legitimately slow batch.
+     */
+    private val requestTimeoutMs: () -> Long = { 0L },
 ) {
     @Volatile private var inFlight: List<QueuedRequest> = emptyList()
 
@@ -157,6 +177,47 @@ class TranslationWorker(
 
     @Volatile
     private var resumeJob: Job? = null
+
+    /**
+     * Lines a rate limit deferred, oldest first, parked OUTSIDE the queue:
+     * while they wait for the provider, cache hits and local lines behind
+     * them keep flowing instead of queueing behind a cooldown.
+     */
+    private val parked = ArrayDeque<QueuedRequest>()
+
+    @Volatile
+    private var parkJob: Job? = null
+
+    /**
+     * When the current parked lines' provider wait actually ends. The
+     * gate cooldown alone cannot say this: a retry-after hint or the
+     * local budget can park lines longer than the cooldown, and using
+     * cooldown==0 as "wait over" would unpark them immediately.
+     */
+    @Volatile
+    private var parkUntilMs: Long = 0L
+
+    /** Accumulated forced-wait time (cooldown/budget); see [QueuedRequest.forcedWaitBaseMs]. */
+    @Volatile
+    private var forcedWaitTotalMs: Long = 0L
+
+    @Volatile
+    private var forcedWaitSinceMs: Long = -1L
+
+    /** Overlapping forced waits (park timer + consumer slice) count once. */
+    private var forcedWaitDepth = 0
+
+    /** How long the in-flight work may legitimately take; the watchdog waits at least this. */
+    @Volatile
+    private var activeExpectedMs: Long = 0L
+
+    /** Enqueue counter: the bypass scan only reruns when the queue changed. */
+    private val enqueueSeq = AtomicLong(0)
+    private var lastBypassScanSeq: Long = -1L
+
+    private val lifecycleLock = Any()
+    private var stopInProgress = false
+    private var pendingStart = false
     private var batchesSent: Int = 0
     private var batchedLines: Int = 0
     private val autoResumes = java.util.concurrent.atomic.AtomicInteger(0)
@@ -170,7 +231,25 @@ class TranslationWorker(
 
     /** Starts the consumer and the watchdog. Idempotent: never two workers. */
     fun start() {
-        if (!running.compareAndSet(false, true)) return
+        synchronized(lifecycleLock) {
+            if (running.get()) return
+            if (stopInProgress) {
+                // A stop is still joining the old consumer: starting now
+                // would run two consumers over one engine. Start right
+                // after the stop completes instead.
+                pendingStart = true
+                return
+            }
+            startLocked()
+        }
+    }
+
+    private fun startLocked() {
+        running.set(true)
+        // A wedged recovery leaves the old watchdog alive with running=false;
+        // never run two of them.
+        watchdogJob?.cancel()
+        watchdogJob = null
         lastProgressAtMillis = now()
         workerJob = scope.launch { consumeLoop() }
         if (enableWatchdog) {
@@ -180,27 +259,64 @@ class TranslationWorker(
     }
 
     /**
-     * Stops the consumer and watchdog and drains the queue. The session is
-     * over: queued lines belong to it and must not leak into the next one.
+     * Stops the consumer, watchdog, resume and park timers and drains the
+     * queue, WAITING for the cancelled coroutines to actually finish: a
+     * fire-and-forget cancel let a dying consumer publish into the next
+     * session and let a pending resume resurrect a stopped line. The wait
+     * is bounded so a wedged native call cannot hang the session stop
+     * forever; the session is over either way and queued lines belong to
+     * it, never to the next one.
      */
-    fun stop() {
-        if (!running.compareAndSet(true, false)) return
-        val inFlightAtStop = inFlight
-        workerJob?.cancel()
-        watchdogJob?.cancel()
-        workerJob = null
-        watchdogJob = null
-        activeRequest = null
-        // Stopping is deliberate: waiting and in-flight lines are kept in the history as untranslated
-        // originals (no loss notice, the user stopped the session).
-        val leftovers = ArrayList<QueuedRequest>(inFlightAtStop)
-        inFlight = emptyList()
-        synchronized(queueLock) { leftovers.addAll(queue); queue.clear() }
+    suspend fun stop() {
+        val jobs: List<Job>
+        val leftovers: List<QueuedRequest>
+        synchronized(lifecycleLock) {
+            if (stopInProgress) return
+            val anyJobAlive = listOfNotNull(workerJob, watchdogJob, resumeJob, parkJob)
+                .any { it.isActive }
+            if (!running.get() && !anyJobAlive) return
+            stopInProgress = true
+            running.set(false)
+            jobs = listOfNotNull(workerJob, watchdogJob, resumeJob, parkJob)
+            workerJob = null
+            watchdogJob = null
+            resumeJob = null
+            parkJob = null
+            resumeCandidate = null
+            activeRequest = null
+            activeExpectedMs = 0L
+            // Stopping is deliberate: waiting, parked and in-flight lines are
+            // kept in the history as untranslated originals (no loss notice,
+            // the user stopped the session).
+            val all = ArrayList<QueuedRequest>(inFlight)
+            inFlight = emptyList()
+            synchronized(queueLock) {
+                all.addAll(parked)
+                parked.clear()
+                all.addAll(queue)
+                queue.clear()
+            }
+            leftovers = all
+        }
+        jobs.forEach { it.cancel() }
+        // Join outside the lock: a finishing consumer may still touch the
+        // queue/status, and start() must be able to register a pending start.
+        val joined = withTimeoutOrNull(STOP_JOIN_TIMEOUT_MS) {
+            jobs.forEach { it.join() }
+        }
+        if (joined == null) log("stop: a worker coroutine did not finish within ${STOP_JOIN_TIMEOUT_MS}ms")
         leftovers.forEach { runCatching { onLost(it, REASON_STOPPED) } }
         lastEnqueuedText = null
         lastEnqueuedSubtitleId = 0L
         updateStatus(RequestState.IDLE, activeRequestId = null)
         log("worker stopped")
+        synchronized(lifecycleLock) {
+            stopInProgress = false
+            if (pendingStart) {
+                pendingStart = false
+                startLocked()
+            }
+        }
     }
 
     /**
@@ -230,18 +346,23 @@ class TranslationWorker(
             enqueuedAtMillis = at,
             subtitleId = subtitleId,
             generation = generation,
+            forcedWaitBaseMs = forcedWaitNowMs(),
         )
         synchronized(queueLock) {
-            while (queue.size >= queueCapacity) {
-                // Full: the oldest queued line is the most stale one.
+            // Parked lines count against the same bound: a long cooldown
+            // must not let the backlog grow past the queue capacity.
+            while (queue.size + parked.size >= queueCapacity) {
+                // Full: the oldest waiting line is the most stale one.
                 // Drop it so the fresh subtitle gets in. Never silent: counted
                 // in the diagnostics and announced once as a notice.
-                val dropped = queue.pollFirst()
+                val dropped = if (parked.isNotEmpty()) parked.pollFirst() else queue.pollFirst()
                 log("queue full: dropped #${dropped?.id}, enqueued #${request.id}")
                 if (dropped != null) markLost(listOf(dropped), REASON_OVERFLOW)
+                if (dropped == null) break
             }
             queue.addLast(request)
         }
+        enqueueSeq.incrementAndGet()
         wakeup.trySend(Unit)
         log("enqueued #${request.id} len=${text.length} depth=${queueSize()}")
         lastEnqueuedText = text
@@ -252,13 +373,117 @@ class TranslationWorker(
 
     fun currentStatus(): WorkerStatus = status
 
+    /** Total forced-wait time up to now, including a wait still in progress. */
+    private fun forcedWaitNowMs(): Long {
+        val since = forcedWaitSinceMs
+        return forcedWaitTotalMs + if (since >= 0L) (now() - since).coerceAtLeast(0L) else 0L
+    }
+
+    /**
+     * Age that counts against [maxQueueAgeMs]: time spent in a provider
+     * cooldown or the request budget is not the line's fault and is
+     * credited back, up to [MAX_FORCED_WAIT_CREDIT_MS] so a day-long quota
+     * block still eventually expires lines instead of holding them forever.
+     */
+    private fun effectiveAgeMs(request: QueuedRequest): Long {
+        val credit = (forcedWaitNowMs() - request.forcedWaitBaseMs)
+            .coerceIn(0L, MAX_FORCED_WAIT_CREDIT_MS)
+        return now() - request.capturedAtMillis - credit
+    }
+
+    private fun isExpired(request: QueuedRequest): Boolean = effectiveAgeMs(request) > maxQueueAgeMs
+
+    private fun beginForcedWait() {
+        synchronized(queueLock) {
+            if (forcedWaitDepth == 0) forcedWaitSinceMs = now()
+            forcedWaitDepth++
+        }
+    }
+
+    private fun endForcedWait() {
+        synchronized(queueLock) {
+            forcedWaitDepth = (forcedWaitDepth - 1).coerceAtLeast(0)
+            if (forcedWaitDepth == 0 && forcedWaitSinceMs >= 0L) {
+                forcedWaitTotalMs += (now() - forcedWaitSinceMs).coerceAtLeast(0L)
+                forcedWaitSinceMs = -1L
+            }
+        }
+        lastProgressAtMillis = now()
+    }
+
+    /** A forced wait slice: progress for the watchdog, credit for the lines. */
+    private suspend fun forcedWaitSlice(ms: Long) {
+        beginForcedWait()
+        try {
+            delay(ms)
+        } finally {
+            endForcedWait()
+        }
+    }
+
+    /**
+     * Parks rate-limited lines outside the queue until the provider allows
+     * requests again, then returns them to the FRONT in order. While parked
+     * they block nothing: cache hits and local lines keep flowing.
+     */
+    private fun parkLines(lines: List<QueuedRequest>, waitMs: Long, countAttempt: Boolean = true) {
+        if (lines.isEmpty()) return
+        val keep = ArrayList<QueuedRequest>()
+        for (line in lines) {
+            if (!countAttempt) keep.add(line)
+            else if (line.attempts + 1 >= MAX_LINE_ATTEMPTS) markLost(listOf(line), REASON_RETRIES)
+            else keep.add(line.copy(attempts = line.attempts + 1))
+        }
+        if (keep.isEmpty()) return
+        parkUntilMs = now() + waitMs.coerceAtLeast(0L)
+        synchronized(queueLock) { parked.addAll(keep) }
+        lastProgressAtMillis = now()
+        scheduleUnpark(waitMs)
+    }
+
+    private fun scheduleUnpark(waitMs: Long) {
+        if (!running.get()) return
+        parkJob?.cancel()
+        parkJob = scope.launch {
+            // The parked lines are in a forced wait the whole time: credit it.
+            beginForcedWait()
+            try {
+                delay(waitMs.coerceAtLeast(1L) + RESUME_SLACK_MS)
+            } finally {
+                endForcedWait()
+            }
+            unpark()
+        }
+    }
+
+    /** Returns parked lines to the front of the queue once the wait is over. */
+    private fun unpark() {
+        if (!running.get()) return
+        val remaining = cooldownRemainingMs()
+        if (remaining > 0L && !RetryAfter.isIndefinite(remaining)) {
+            scheduleUnpark(remaining)
+            return
+        }
+        val lines = synchronized(queueLock) {
+            val all = ArrayList(parked)
+            parked.clear()
+            all.asReversed().forEach { queue.addFirst(it) }
+            all
+        }
+        if (lines.isNotEmpty()) {
+            lastProgressAtMillis = now()
+            wakeup.trySend(Unit)
+            log("unparked ${lines.size} line(s) after the provider wait")
+        }
+    }
+
     private suspend fun consumeLoop() {
         try {
             while (currentCoroutineContext().isActive) {
                 val request = synchronized(queueLock) { queue.pollFirst() }
-                if (request != null && now() - request.capturedAtMillis > maxQueueAgeMs) {
-                    // Max Queue Age: a line this old waited too long for the
-                    // provider. It is counted and announced, never silent.
+                if (request != null && isExpired(request)) {
+                    // Max Queue Age: a line this old waited too long. It is
+                    // counted and announced, never silent.
                     log("dropped #${request.id}: older than maxQueueAgeMs=$maxQueueAgeMs")
                     markLost(listOf(request), REASON_EXPIRED)
                     continue
@@ -272,36 +497,98 @@ class TranslationWorker(
                 }
                 val batching = batchProcessor != null
                 if (batching) {
-                    // While the provider's wait is active nothing is sent and
-                    // nothing is dropped: lines keep queueing (bounded) and go
-                    // out together once the wait has passed.
-                    val coolMs = cooldownRemainingMs()
-                    if (coolMs > 0L && !RetryAfter.isIndefinite(coolMs)) {
+                    // Waits apply only to lines that will actually go online:
+                    // a LOCAL line or a cache hit passes at once, even in the
+                    // middle of a provider cooldown.
+                    val online = try {
+                        goesOnline(request)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        true // unknown destination: keep the provider waits
+                    }
+                    val coolMs = if (online) cooldownRemainingMs() else 0L
+                    val budgetFull = online && recentOnlineRequests() >= hardRequestsPerMinute
+                    if ((coolMs > 0L && !RetryAfter.isIndefinite(coolMs)) || budgetFull) {
+                        // A cache/local line behind this one must not wait for
+                        // the provider either: serve the first such line now.
+                        var bypass: QueuedRequest? = null
+                        val seq = enqueueSeq.get()
+                        val candidates = if (seq != lastBypassScanSeq) {
+                            lastBypassScanSeq = seq
+                            synchronized(queueLock) { queue.toList() }
+                        } else {
+                            emptyList()
+                        }
+                        for (candidate in candidates) {
+                            if (isExpired(candidate)) continue
+                            val candidateOnline = try {
+                                goesOnline(candidate)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                true
+                            }
+                            if (!candidateOnline) {
+                                bypass = candidate
+                                break
+                            }
+                        }
+                        if (bypass != null) {
+                            synchronized(queueLock) {
+                                queue.remove(bypass)
+                                queue.addFirst(request)
+                            }
+                            lastBypassScanSeq = -1L // more bypass lines may follow
+                            runSingle(bypass)
+                            continue
+                        }
                         synchronized(queueLock) { queue.addFirst(request) }
                         lastProgressAtMillis = now()
-                        updateStatus(
-                            RequestState.RATE_LIMITED,
-                            activeRequestId = null,
-                            cooldownUntilMillis = now() + coolMs,
+                        if (coolMs > 0L) {
+                            updateStatus(
+                                RequestState.RATE_LIMITED,
+                                activeRequestId = null,
+                                cooldownUntilMillis = now() + coolMs,
+                            )
+                        } else if (status.state == RequestState.RATE_LIMITED) {
+                            // Cooldown ended but our own minute budget is
+                            // still full: waiting for budget is queueing,
+                            // not a provider rate limit.
+                            updateStatus(
+                                RequestState.QUEUED,
+                                activeRequestId = null,
+                                cooldownUntilMillis = -1L,
+                            )
+                        }
+                        forcedWaitSlice(
+                            if (coolMs > 0L) minOf(coolMs, WAIT_SLICE_MS) else WAIT_SLICE_MS,
                         )
-                        delay(minOf(coolMs, WAIT_SLICE_MS))
                         continue
                     }
                     // The wait is over (or there never was one): the state must not keep claiming a rate limit.
                     if (status.state == RequestState.RATE_LIMITED) {
                         updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L)
                     }
-                    // Hard budget: stay under the provider's per-minute request limit instead of finding it
-                    // with a rejection. The line goes back to the front and the queue keeps filling.
-                    if (recentOnlineRequests() >= hardRequestsPerMinute) {
+                    // Parked lines are older than this one. If their
+                    // provider wait has ended, return them to the front
+                    // BEFORE the coalesce delay and batch formation;
+                    // otherwise this consumer sends the newer lines first
+                    // and the parked line trails as a single request after
+                    // the unpark slack, reversing their order. The wait
+                    // that counts is the park deadline itself, not the
+                    // gate cooldown (a retry-after or local-budget park
+                    // can outlast a zero cooldown).
+                    val hasParked = synchronized(queueLock) { parked.isNotEmpty() }
+                    if (online && hasParked && now() >= parkUntilMs - RESUME_SLACK_MS) {
                         synchronized(queueLock) { queue.addFirst(request) }
-                        lastProgressAtMillis = now()
-                        delay(WAIT_SLICE_MS)
+                        unpark()
                         continue
                     }
-                    // Close to the request budget: gather waiting lines for a moment so
-                    // one request carries more of them (delay only, nothing skipped).
-                    if (recentOnlineRequests() >= softRequestsPerMinute) {
+                    // Close to the request budget: gather waiting lines for a
+                    // moment so one request carries more of them. Short: a
+                    // subtitle cannot wait seconds for batching efficiency.
+                    if (online && recentOnlineRequests() >= softRequestsPerMinute) {
                         delay(coalesceWindowMs)
                         lastProgressAtMillis = now()
                     }
@@ -311,93 +598,7 @@ class TranslationWorker(
                         continue
                     }
                 }
-                activeRequest = request
-                inFlight = listOf(request)
-                lastProgressAtMillis = now()
-                updateStatus(RequestState.TRANSLATING, activeRequestId = request.id)
-                log(
-                    "started #${request.id} waited=${now() - request.enqueuedAtMillis}ms " +
-                        "depth=${queueSize()}",
-                )
-                val startedAt = now()
-                try {
-                    val outcome = processor(request)
-                    lastProgressAtMillis = now()
-                    val state = if (outcome.usedLocalFallback) {
-                        RequestState.LOCAL_FALLBACK
-                    } else {
-                        RequestState.SUCCESS
-                    }
-                    log(
-                        "finished #${request.id} state=$state engine=${outcome.engineId} " +
-                            "took=${now() - startedAt}ms depth=${queueSize()}",
-                    )
-                    autoResumes.set(0)
-                    updateStatus(state, activeRequestId = null, clearError = true)
-                } catch (timeout: TimeoutCancellationException) {
-                    // A timeout is a failed request, not a cancellation:
-                    // classify it and keep the loop alive. Checked before
-                    // CancellationException because it subclasses it.
-                    lastProgressAtMillis = now()
-                    log("failed #${request.id} state=TIMEOUT took=${now() - startedAt}ms")
-                    updateStatus(
-                        RequestState.TIMEOUT,
-                        activeRequestId = null,
-                        error = TranslationErrorCode.of(timeout),
-                    )
-                    markLost(listOf(request), REASON_FAILED)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    lastProgressAtMillis = now()
-                    val state = classify(error)
-                    val code = TranslationErrorCode.of(error)
-                    // One failed request changes nothing about the loop: the
-                    // next queued line is processed right after.
-                    log(
-                        "failed #${request.id} state=$state code=$code " +
-                            "took=${now() - startedAt}ms depth=${queueSize()}",
-                    )
-                    val waitMs = (error as? QuotaExceededException)?.let {
-                        maxOf(cooldownRemainingMs(), it.retryAfterMs ?: 0L)
-                    } ?: 0L
-                    if (error is QuotaExceededException && !error.fromCooldown) {
-                        val hint = error.retryAfterMs?.takeIf { !RetryAfter.isIndefinite(it) }
-                            ?.let { "/wait=${it / 1_000L}s" }.orEmpty()
-                        status = status.copy(
-                            lastProviderLimit = code + hint,
-                            lastProviderLimitAtMillis = now(),
-                        )
-                    }
-                    val ownBudget = (error as? QuotaExceededException)?.localBudget == true
-                    if (ownBudget) {
-                        // Our own per-minute pacing, not a provider limit: wait without a rate-limit state.
-                        updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
-                        requeueFront(listOf(request), countAttempt = false)
-                        delay(minOf(maxOf(error.retryAfterMs ?: WAIT_SLICE_MS, 1L), WAIT_SLICE_MS))
-                        continue
-                    }
-                    updateStatus(
-                        state,
-                        activeRequestId = null,
-                        error = code,
-                        cooldownUntilMillis = when {
-                            waitMs <= 0L -> null
-                            RetryAfter.isIndefinite(waitMs) -> Long.MAX_VALUE
-                            else -> now() + waitMs
-                        },
-                    )
-                    // An unrepresentable provider hint is a block that needs deliberate recovery:
-                    // no automatic resume is scheduled for it.
-                    if (error is QuotaExceededException && !RetryAfter.isIndefinite(waitMs)) {
-                        if (batchProcessor != null) requeueFront(listOf(request)) else scheduleResume(request, waitMs)
-                    } else {
-                        markLost(listOf(request), REASON_FAILED)
-                    }
-                } finally {
-                    activeRequest = null
-                    inFlight = emptyList()
-                }
+                runSingle(request)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -405,6 +606,104 @@ class TranslationWorker(
             // The loop itself broke (processor threw an Error, deque broken):
             // the watchdog sees no progress and recovers the worker.
             log("worker loop crashed: ${error.javaClass.simpleName}")
+        }
+    }
+
+    /** One line through the processor; every failure is classified, none kills the loop. */
+    private suspend fun runSingle(request: QueuedRequest) {
+        activeRequest = request
+        inFlight = listOf(request)
+        // One engine call plus the quality-gate redo, each under the user's
+        // timeout: the watchdog must not call that a stall.
+        activeExpectedMs = requestTimeoutMs() * 2L
+        lastProgressAtMillis = now()
+        updateStatus(RequestState.TRANSLATING, activeRequestId = request.id)
+        log(
+            "started #${request.id} waited=${now() - request.enqueuedAtMillis}ms " +
+                "depth=${queueSize()}",
+        )
+        val startedAt = now()
+        try {
+            val outcome = processor(request)
+            lastProgressAtMillis = now()
+            val state = if (outcome.usedLocalFallback) {
+                RequestState.LOCAL_FALLBACK
+            } else {
+                RequestState.SUCCESS
+            }
+            log(
+                "finished #${request.id} state=$state engine=${outcome.engineId} " +
+                    "took=${now() - startedAt}ms depth=${queueSize()}",
+            )
+            autoResumes.set(0)
+            updateStatus(state, activeRequestId = null, clearError = true)
+        } catch (timeout: TimeoutCancellationException) {
+            // A timeout is a failed request, not a cancellation:
+            // classify it and keep the loop alive. Checked before
+            // CancellationException because it subclasses it.
+            lastProgressAtMillis = now()
+            log("failed #${request.id} state=TIMEOUT took=${now() - startedAt}ms")
+            updateStatus(
+                RequestState.TIMEOUT,
+                activeRequestId = null,
+                error = TranslationErrorCode.of(timeout),
+            )
+            markLost(listOf(request), REASON_FAILED)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            lastProgressAtMillis = now()
+            val state = classify(error)
+            val code = TranslationErrorCode.of(error)
+            // One failed request changes nothing about the loop: the
+            // next queued line is processed right after.
+            log(
+                "failed #${request.id} state=$state code=$code " +
+                    "took=${now() - startedAt}ms depth=${queueSize()}",
+            )
+            val waitMs = (error as? QuotaExceededException)?.let {
+                maxOf(cooldownRemainingMs(), it.retryAfterMs ?: 0L)
+            } ?: 0L
+            if (error is QuotaExceededException) recordRealLimit(error, code)
+            val ownBudget = (error as? QuotaExceededException)?.localBudget == true
+            if (ownBudget) {
+                // Our own per-minute pacing, not a provider limit: park the
+                // line without a rate-limit state and keep serving others.
+                updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
+                if (batchProcessor != null) {
+                    parkLines(
+                        listOf(request),
+                        waitMs = maxOf(error.retryAfterMs ?: WAIT_SLICE_MS, 1L),
+                        countAttempt = false,
+                    )
+                } else {
+                    requeueFront(listOf(request), countAttempt = false)
+                    forcedWaitSlice(minOf(maxOf(error.retryAfterMs ?: WAIT_SLICE_MS, 1L), WAIT_SLICE_MS))
+                }
+                return
+            }
+            updateStatus(
+                state,
+                activeRequestId = null,
+                error = code,
+                cooldownUntilMillis = when {
+                    waitMs <= 0L -> null
+                    RetryAfter.isIndefinite(waitMs) -> Long.MAX_VALUE
+                    else -> now() + waitMs
+                },
+            )
+            // An unrepresentable provider hint is a block that needs deliberate recovery:
+            // no automatic resume is scheduled for it.
+            if (error is QuotaExceededException && !RetryAfter.isIndefinite(waitMs)) {
+                if (batchProcessor != null) parkLines(listOf(request), waitMs)
+                else scheduleResume(request, waitMs)
+            } else {
+                markLost(listOf(request), REASON_FAILED)
+            }
+        } finally {
+            activeRequest = null
+            inFlight = emptyList()
+            activeExpectedMs = 0L
         }
     }
 
@@ -418,7 +717,7 @@ class TranslationWorker(
                 val next = queue.peekFirst() ?: break
                 if (chars + next.text.length > maxBatchChars) break
                 queue.pollFirst()
-                if (now() - next.capturedAtMillis > maxQueueAgeMs) {
+                if (isExpired(next)) {
                     markLost(listOf(next), REASON_EXPIRED)
                     continue
                 }
@@ -433,12 +732,29 @@ class TranslationWorker(
         val lead = batch.first()
         activeRequest = lead
         inFlight = batch
+        // Batch call (1.5x the line timeout) plus a possible one-line redo
+        // per line (call + quality retry): the watchdog deadline follows
+        // the work, not a fixed guess.
+        activeExpectedMs = requestTimeoutMs() * (3L + batch.size * 4L) / 2L
         lastProgressAtMillis = now()
         updateStatus(RequestState.TRANSLATING, activeRequestId = lead.id)
         log("started batch #${lead.id} size=${batch.size} depth=${queueSize()}")
         val startedAt = now()
         try {
-            val result = batchProcessor!!(batch)
+            // A batch processor that throws instead of reporting must not
+            // kill the consumer loop: its failure becomes a batch result
+            // (quota lines retryable, everything else lost and counted).
+            val result = try {
+                batchProcessor!!(batch)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (error is QuotaExceededException) {
+                    BatchResult(null, retry = batch, error = error)
+                } else {
+                    BatchResult(null, lost = batch, error = error)
+                }
+            }
             lastProgressAtMillis = now()
             val error = result.error
             if (error == null) {
@@ -469,13 +785,17 @@ class TranslationWorker(
                 )
                 val localBudget = (error as? QuotaExceededException)?.localBudget == true
                 if (localBudget) {
-                    // Our own pacing, not a provider limit: the lines wait again, no attempt is used up and no
-                    // rate-limit state is shown. The budget check at the top of the loop holds them.
+                    // Our own pacing, not a provider limit: the lines park
+                    // without using an attempt or showing a rate-limit state,
+                    // and other lines keep flowing meanwhile.
                     updateStatus(RequestState.QUEUED, activeRequestId = null, cooldownUntilMillis = -1L, clearError = true)
-                    requeueFront(result.retry, countAttempt = false)
-                    delay(minOf(maxOf((error as QuotaExceededException).retryAfterMs ?: WAIT_SLICE_MS, 1L), WAIT_SLICE_MS))
+                    parkLines(
+                        result.retry,
+                        waitMs = maxOf((error as QuotaExceededException).retryAfterMs ?: WAIT_SLICE_MS, 1L),
+                        countAttempt = false,
+                    )
                 } else if (result.retry.isNotEmpty() && RetryAfter.isIndefinite(waitMs)) markLost(result.retry, REASON_FAILED)
-                else if (result.retry.isNotEmpty()) requeueFront(result.retry)
+                else if (result.retry.isNotEmpty()) parkLines(result.retry, waitMs)
             }
             if (result.lost.isNotEmpty()) markLost(result.lost, REASON_FAILED)
         } catch (cancelled: CancellationException) {
@@ -483,6 +803,7 @@ class TranslationWorker(
         } finally {
             activeRequest = null
             inFlight = emptyList()
+            activeExpectedMs = 0L
         }
     }
 
@@ -534,7 +855,7 @@ class TranslationWorker(
         val candidate = resumeCandidate ?: return
         resumeCandidate = null
         // The wait is over: the state no longer reads as "waiting" even if the line is dropped below.
-        updateStatus(RequestState.RATE_LIMITED, activeRequestId = null, cooldownUntilMillis = -1L)
+        updateStatus(RequestState.IDLE, activeRequestId = null, cooldownUntilMillis = -1L)
         if (!running.get()) return
         if (!isRelevant(candidate)) {
             log("resume skipped #${candidate.id}: no longer on screen or session changed")
@@ -561,15 +882,32 @@ class TranslationWorker(
     private suspend fun watchdogLoop() {
         while (true) {
             delay(watchdogIntervalMs)
-            val pending = activeRequest != null || queueSize() > 0
+            if (!running.get()) continue
+            // Parked lines whose timer died (or whose wait already ended)
+            // go back to the queue instead of stranding until the next line.
+            val parkedWaiting = synchronized(queueLock) { parked.isNotEmpty() }
+            if (parkedWaiting && parkJob?.isActive != true && cooldownRemainingMs() <= 0L) {
+                unpark()
+            }
+            // Parked lines are waiting on the provider by design, not a stall.
+            val pending = activeRequest != null || synchronized(queueLock) { queue.isNotEmpty() }
             val silentFor = now() - lastProgressAtMillis
+            // The deadline follows the work in flight: a batch under a 60s
+            // user timeout may legitimately run far past the fixed stall
+            // threshold, and killing it mid-flight loses every line in it.
+            // Forced waits and finished work heartbeat lastProgress, so
+            // silence past BOTH bounds is a real stall.
+            val deadlineMs = maxOf(
+                stallThresholdMs,
+                if (activeExpectedMs > 0L) activeExpectedMs + WATCHDOG_SLACK_MS else 0L,
+            )
             // A dead consumer with the worker still running is itself a
             // stall: restart it even when the queue happens to be empty.
             val consumerDead = workerJob?.isActive == false
             when {
                 consumerDead -> recoverOnce("consumer coroutine died")
-                pending && silentFor > stallThresholdMs ->
-                    recoverOnce("no progress for ${silentFor}ms")
+                pending && silentFor > deadlineMs ->
+                    recoverOnce("no progress for ${silentFor}ms (deadline ${deadlineMs}ms)")
             }
         }
     }
@@ -586,10 +924,14 @@ class TranslationWorker(
         if (!recovering.compareAndSet(false, true)) return
         try {
             log("WATCHDOG RECOVERING: $reason")
-            val dropped = activeRequest
+            val dropped = inFlight
             activeRequest = null
-            if (dropped != null) {
-                log("dropped stuck request #${dropped.id} during recovery")
+            inFlight = emptyList()
+            activeExpectedMs = 0L
+            if (dropped.isNotEmpty()) {
+                log("dropped ${dropped.size} stuck line(s) during recovery")
+                // Kept as untranslated originals, never silently discarded.
+                markLost(dropped, REASON_FAILED)
             }
             // Never run two consumers: a consumer stuck in a non-cancellable
             // native op (ONNX decode) keeps running after cancel(), so the
@@ -604,7 +946,16 @@ class TranslationWorker(
             if (oldJob != null && joined == null) {
                 log("consumer did not stop within ${RECOVERY_JOIN_TIMEOUT_MS}ms; engine wedged, worker stopped")
                 running.set(false)
-                synchronized(queueLock) { queue.clear() }
+                resumeJob?.cancel()
+                parkJob?.cancel()
+                val leftovers = synchronized(queueLock) {
+                    val all = ArrayList<QueuedRequest>(parked)
+                    parked.clear()
+                    all.addAll(queue)
+                    queue.clear()
+                    all
+                }
+                if (leftovers.isNotEmpty()) markLost(leftovers, REASON_FAILED)
                 updateStatus(
                     RequestState.ENGINE_STUCK,
                     activeRequestId = null,
@@ -612,6 +963,7 @@ class TranslationWorker(
                 )
                 return
             }
+            if (!running.get()) return
             workerJob = scope.launch { consumeLoop() }
             lastProgressAtMillis = now()
             status = status.copy(recoveryCount = status.recoveryCount + 1)
@@ -625,6 +977,7 @@ class TranslationWorker(
     private fun classify(error: Exception): RequestState = when (error) {
         is QuotaExceededException -> RequestState.RATE_LIMITED
         is ApiAuthException, is OnlineNotConfiguredException -> RequestState.AUTH_ERROR
+        is ProviderBadRequestException -> RequestState.UNKNOWN
         is ProviderRefusedException -> RequestState.PROVIDER_REFUSED
         is ProviderUnavailableException, is IOException -> RequestState.NETWORK_ERROR
         is com.gamelingo.mobile.translate.local.LocalAiTranslationEngine.ModelNotInstalledException,
@@ -669,7 +1022,7 @@ class TranslationWorker(
         TranslationSessionBus.onWorkerStatus(status)
     }
 
-    private fun queueSize(): Int = synchronized(queueLock) { queue.size }
+    private fun queueSize(): Int = synchronized(queueLock) { queue.size + parked.size }
 
     private fun log(message: String) {
         logger(
@@ -695,7 +1048,22 @@ class TranslationWorker(
         // the user's AI Studio for gemini-3.5-flash-lite. Above this many requests in the last minute,
         // lines are gathered for the window below before each send.
         const val DEFAULT_SOFT_REQUESTS_PER_MINUTE = 10
-        const val DEFAULT_COALESCE_WINDOW_MS = 5_000L
+
+        /**
+         * Gathering window near the request budget. A subtitle lives for a
+         * few seconds: 5s of coalescing showed translations after the line
+         * left the screen, so the window is a fraction of a second.
+         */
+        const val DEFAULT_COALESCE_WINDOW_MS = 500L
+
+        /** Most forced-wait credit a line can earn against its queue age. */
+        const val MAX_FORCED_WAIT_CREDIT_MS = 600_000L
+
+        /** Slack past the in-flight work's own deadline before recovery. */
+        const val WATCHDOG_SLACK_MS = 15_000L
+
+        /** How long stop() waits for cancelled worker coroutines to finish. */
+        const val STOP_JOIN_TIMEOUT_MS = 15_000L
 
         const val DEFAULT_QUEUE_CAPACITY = 16
         const val DEFAULT_DEDUP_WINDOW_MS = 2_000L

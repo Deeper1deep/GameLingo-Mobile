@@ -23,6 +23,12 @@ data class CacheContext(
         com.gamelingo.mobile.data.settings.ArabicTranslationMode.EGYPTIAN_ARABIC,
     /** Prompt wording version for the request's mode at request time. */
     val promptVersion: Int,
+    /**
+     * Prompt-composer module version: a module wording change alters the
+     * system prompt without touching the mode mandate, so it keys the cache
+     * too instead of serving pre-change answers.
+     */
+    val promptModulesVersion: Int = PromptComposer.MODULES_VERSION,
     /** Hash of the context lines actually sent; 0 when context is disabled. */
     val contextSignature: Long,
     /** Understanding dataset version: new idiom knowledge changes output. */
@@ -47,7 +53,8 @@ data class CacheContext(
     }
 
     companion object {
-        const val LANGUAGE_PAIR = "en-ar"
+        /** From the central pair definition; never hard-code a second copy. */
+        const val LANGUAGE_PAIR = TranslationLanguages.CACHE_KEY
 
         /**
          * Stable signature for the context lines sent with a request. A

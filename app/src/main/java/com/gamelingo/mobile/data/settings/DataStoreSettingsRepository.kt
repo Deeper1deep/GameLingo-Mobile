@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -29,8 +31,9 @@ internal val Context.settingsDataStore: DataStore<Preferences> by preferencesDat
  * The encrypted API key lives in its own DataStore file, excluded from cloud
  * backup and device transfer (res/xml/backup_rules.xml, data_extraction_rules.xml):
  * its ciphertext is bound to this device's Keystore and is useless (and a
- * needless leak surface) anywhere else. Everything else stays in
- * "gamelingo_settings" and is backed up normally.
+ * needless leak surface) anywhere else. "gamelingo_settings" is excluded too:
+ * until the one-time migration below has run it may still hold a legacy
+ * plaintext key, and a backup must never be the copy that leaks it.
  */
 private val Context.secretsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "gamelingo_secrets",
@@ -45,6 +48,15 @@ class DataStoreSettingsRepository @Inject constructor(
     private val dataStore = context.settingsDataStore
     private val secretStore = context.secretsDataStore
     private val migrationDone = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    // Serializes migration against an explicit save/clear of the key, so a
+    // migration that read the legacy value can never resurrect a key the user
+    // just cleared, nor overwrite one they just saved.
+    private val apiKeyMutex = Mutex()
+    private val migrationFailures = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Diagnostic count of failed migration attempts (never carries key material). */
+    internal fun apiKeyMigrationFailureCount(): Long = migrationFailures.get()
 
     // flowOn(IO) is load-bearing: the map resolves the API key, which can
     // touch the Android Keystore. That work must never run on a collector's
@@ -251,95 +263,150 @@ class DataStoreSettingsRepository @Inject constructor(
     }
 
     override suspend fun setOnlineApiKey(key: String) {
-        val trimmed = key.trim()
-        // Keystore encryption off the caller's thread: this is invoked from
-        // view models on the main thread.
-        val encrypted = if (trimmed.isEmpty()) {
-            null
-        } else {
-            withContext(Dispatchers.IO) { apiKeyCipher.encrypt(trimmed) }
-        }
-        // New location first; only then drop the legacy copies, so a crash
-        // in between can never leave the user with no key at all.
-        secretStore.edit { secrets ->
-            if (encrypted == null) {
-                secrets.remove(KEY_ONLINE_API_KEY_ENC)
+        apiKeyMutex.withLock {
+            val trimmed = key.trim()
+            // Keystore encryption off the caller's thread: this is invoked from
+            // view models on the main thread.
+            val encrypted = if (trimmed.isEmpty()) {
+                null
             } else {
-                secrets[KEY_ONLINE_API_KEY_ENC] = encrypted
+                withContext(Dispatchers.IO) { apiKeyCipher.encrypt(trimmed) }
             }
-        }
-        dataStore.edit { prefs ->
-            prefs.remove(KEY_ONLINE_API_KEY_ENC)
-            prefs.remove(KEY_ONLINE_API_KEY)
+            // New location first; only then drop the legacy copies, so a crash
+            // in between can never leave the user with no key at all.
+            secretStore.edit { secrets ->
+                if (encrypted == null) {
+                    secrets.remove(KEY_ONLINE_API_KEY_ENC)
+                } else {
+                    secrets[KEY_ONLINE_API_KEY_ENC] = encrypted
+                }
+            }
+            dataStore.edit { prefs ->
+                prefs.remove(KEY_ONLINE_API_KEY_ENC)
+                prefs.remove(KEY_ONLINE_API_KEY)
+            }
         }
     }
 
     /**
      * Reads the key from the secrets store, falling back to a not-yet-migrated
-     * legacy value (encrypted or plaintext) so the key keeps working between
+     * legacy value (encrypted, then plaintext) so the key keeps working between
      * the update and the one-time migration. A corrupt or undecryptable value
-     * - for example ciphertext restored onto another device - reads as no key.
+     * in one location never masks a still-usable key in another.
      */
     private fun resolveApiKey(prefs: Preferences, secrets: Preferences): String {
-        val encrypted = secrets[KEY_ONLINE_API_KEY_ENC] ?: prefs[KEY_ONLINE_API_KEY_ENC]
-        if (encrypted != null) {
-            return apiKeyCipher.decrypt(encrypted).orEmpty()
+        for (encoded in listOf(secrets[KEY_ONLINE_API_KEY_ENC], prefs[KEY_ONLINE_API_KEY_ENC])) {
+            val decoded = encoded?.takeIf { it.isNotBlank() }
+                ?.let { apiKeyCipher.decrypt(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (decoded != null) return decoded
         }
-        return prefs[KEY_ONLINE_API_KEY].orEmpty()
+        return prefs[KEY_ONLINE_API_KEY].orEmpty().trim()
     }
 
     /**
      * One-time, race-safe move of the key into the secrets store.
-     *  - never overwrites a key the user saved meanwhile (decided inside the
-     *    atomic secrets edit);
-     *  - legacy plaintext is removed only after the new copy decrypts back;
-     *  - an undecryptable legacy ciphertext (restored from another device) is
+     *  - serialized with [setOnlineApiKey] on [apiKeyMutex]: a save or clear
+     *    that lands first is never undone by a stale legacy snapshot;
+     *  - never overwrites a valid key already in the secrets store (decided
+     *    inside the atomic secrets edit), but does replace a blank or
+     *    undecryptable value there, which would otherwise block migration
+     *    forever and leave the legacy plaintext in place;
+     *  - legacy plaintext is removed only after a decryptable copy exists in
+     *    the secrets store (the migrated candidate, or a valid key the user
+     *    already saved there);
+     *  - an undecryptable legacy ciphertext with no plaintext behind it is
      *    discarded instead of being copied forward;
-     *  - a failure leaves the legacy value in place and allows a retry.
+     *  - a failure keeps the working legacy value, counts the attempt for
+     *    diagnostics (exception type only, never key material) and allows a
+     *    retry on the next call.
      */
     override suspend fun migrateApiKeyIfNeeded() {
         if (!migrationDone.compareAndSet(false, true)) return
         try {
-            val snapshot = dataStore.data.first()
-            val legacyEnc = snapshot[KEY_ONLINE_API_KEY_ENC]
-            val plaintext = snapshot[KEY_ONLINE_API_KEY].orEmpty()
-            if (legacyEnc.isNullOrBlank() && plaintext.isBlank()) return
-
-            val usableLegacyEnc = legacyEnc?.takeIf { it.isNotBlank() && apiKeyCipher.decrypt(it) != null }
-            val candidate: String? = usableLegacyEnc ?: if (plaintext.isNotBlank()) {
-                runCatching { apiKeyCipher.encrypt(plaintext) }.getOrNull()
-                    ?.takeIf { apiKeyCipher.decrypt(it) == plaintext }
-            } else {
-                null
-            }
-            if (candidate == null) {
-                if (plaintext.isNotBlank()) {
-                    // Could not encrypt: keep the working plaintext, try again later.
-                    migrationDone.set(false)
-                } else {
-                    // Only an undecryptable ciphertext remained: it can never work here.
-                    dataStore.edit { it.remove(KEY_ONLINE_API_KEY_ENC) }
-                }
-                return
-            }
-            secretStore.edit { secrets ->
-                if (secrets[KEY_ONLINE_API_KEY_ENC].isNullOrBlank()) {
-                    secrets[KEY_ONLINE_API_KEY_ENC] = candidate
-                }
-            }
-            val stored = secretStore.data.first()[KEY_ONLINE_API_KEY_ENC]
-            if (!stored.isNullOrBlank() && apiKeyCipher.decrypt(stored) != null) {
-                dataStore.edit { prefs ->
-                    prefs.remove(KEY_ONLINE_API_KEY_ENC)
-                    prefs.remove(KEY_ONLINE_API_KEY)
-                }
-            } else {
-                migrationDone.set(false)
+            apiKeyMutex.withLock {
+                withContext(Dispatchers.IO) { migrateApiKeyLocked() }
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             migrationDone.set(false)
             throw cancelled
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            migrationFailures.incrementAndGet()
+            migrationDone.set(false)
+            android.util.Log.w(TAG, "api key migration failed: ${error.javaClass.simpleName}")
+        }
+    }
+
+    private suspend fun migrateApiKeyLocked() {
+        val snapshot = dataStore.data.first()
+        val legacyEnc = snapshot[KEY_ONLINE_API_KEY_ENC]
+        val plaintext = snapshot[KEY_ONLINE_API_KEY].orEmpty().trim()
+        val existingSecret = secretStore.data.first()[KEY_ONLINE_API_KEY_ENC]
+        val hasValidSecret = !existingSecret.isNullOrBlank() &&
+            !apiKeyCipher.decrypt(existingSecret).isNullOrBlank()
+
+        if (legacyEnc.isNullOrBlank() && plaintext.isBlank()) {
+            // Nothing to move; still drop blank legacy placeholders so no
+            // stale key-shaped value lingers in the settings file.
+            if (legacyEnc != null || snapshot[KEY_ONLINE_API_KEY] != null) {
+                dataStore.edit { prefs ->
+                    prefs.remove(KEY_ONLINE_API_KEY_ENC)
+                    prefs.remove(KEY_ONLINE_API_KEY)
+                }
+            }
+            return
+        }
+
+        if (hasValidSecret) {
+            // The user already has a working key in the secrets store; the
+            // legacy copies are pure leak surface now. Remove them without
+            // touching the valid secret.
+            dataStore.edit { prefs ->
+                prefs.remove(KEY_ONLINE_API_KEY_ENC)
+                prefs.remove(KEY_ONLINE_API_KEY)
+            }
+            return
+        }
+
+        val usableLegacyEnc = legacyEnc?.takeIf {
+            it.isNotBlank() && !apiKeyCipher.decrypt(it).isNullOrBlank()
+        }
+        val candidate: String? = usableLegacyEnc ?: if (plaintext.isNotBlank()) {
+            runCatching { apiKeyCipher.encrypt(plaintext) }.getOrNull()
+                ?.takeIf { apiKeyCipher.decrypt(it) == plaintext }
+        } else {
+            null
+        }
+        if (candidate == null) {
+            if (plaintext.isNotBlank()) {
+                // Could not encrypt: keep the working plaintext, try again later.
+                migrationFailures.incrementAndGet()
+                migrationDone.set(false)
+            } else {
+                // Only an undecryptable ciphertext remained: it can never work here.
+                dataStore.edit { prefs ->
+                    prefs.remove(KEY_ONLINE_API_KEY_ENC)
+                    prefs.remove(KEY_ONLINE_API_KEY)
+                }
+            }
+            return
+        }
+        secretStore.edit { secrets ->
+            val current = secrets[KEY_ONLINE_API_KEY_ENC]
+            // Replace only a missing/unusable value; a valid key saved
+            // meanwhile always wins over the migrated candidate.
+            if (current.isNullOrBlank() || apiKeyCipher.decrypt(current).isNullOrBlank()) {
+                secrets[KEY_ONLINE_API_KEY_ENC] = candidate
+            }
+        }
+        val stored = secretStore.data.first()[KEY_ONLINE_API_KEY_ENC]
+        if (!stored.isNullOrBlank() && !apiKeyCipher.decrypt(stored).isNullOrBlank()) {
+            dataStore.edit { prefs ->
+                prefs.remove(KEY_ONLINE_API_KEY_ENC)
+                prefs.remove(KEY_ONLINE_API_KEY)
+            }
+        } else {
+            migrationFailures.incrementAndGet()
             migrationDone.set(false)
         }
     }
@@ -418,6 +485,7 @@ class DataStoreSettingsRepository @Inject constructor(
     }
 
     private companion object {
+        const val TAG = "DataStoreSettings"
         val KEY_SHOW_ORIGINAL = booleanPreferencesKey("show_original_text")
         val KEY_PRESERVE_COLORS = booleanPreferencesKey("preserve_source_colors")
         val KEY_CUSTOM_REGION_ON = booleanPreferencesKey("custom_region_enabled")

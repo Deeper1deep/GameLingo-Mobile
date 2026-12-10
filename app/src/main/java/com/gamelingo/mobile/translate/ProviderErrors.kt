@@ -24,7 +24,7 @@ data class ProviderErrorInfo(
         )
         private val STATUS_RE = Regex("\"status\"\\s*:\\s*\"([A-Z_]{3,40})\"")
         private val QUOTA_ID_RE = Regex("\"quotaId\"\\s*:\\s*\"([A-Za-z0-9_\\-]{1,100})\"")
-        private val RETRY_DELAY_RE = Regex("\"retryDelay\"\\s*:\\s*\"(\\d+)(?:\\.\\d+)?s\"")
+        private val RETRY_DELAY_RE = Regex("\"retryDelay\"\\s*:\\s*\"(\\d+)(?:\\.(\\d+))?s\"")
         private const val MAX_BODY_CHARS = 8_000
 
         /** Extracts only whitelisted fields; null body or no match gives an empty info. */
@@ -33,7 +33,9 @@ data class ProviderErrorInfo(
             val text = body.take(MAX_BODY_CHARS)
             val status = STATUS_RE.find(text)?.groupValues?.get(1)?.takeIf { it in STATUSES }
             val quota = QUOTA_ID_RE.find(text)?.groupValues?.get(1)
-            val delay = RETRY_DELAY_RE.find(text)?.groupValues?.get(1)?.let { RetryAfter.secondsToMillis(it) }
+            val delay = RETRY_DELAY_RE.find(text)?.let { match ->
+                RetryAfter.fractionalSecondsToMillis(match.groupValues[1], match.groupValues[2])
+            }
             return ProviderErrorInfo(status, quota, delay)
         }
     }
@@ -54,6 +56,24 @@ object RetryAfter {
     fun secondsToMillis(digits: String): Long {
         val seconds = digits.toLongOrNull() ?: return INDEFINITE_MS
         return if (seconds > Long.MAX_VALUE / 2 / 1_000L) INDEFINITE_MS else seconds * 1_000L
+    }
+
+    /**
+     * A fractional provider delay ("1.9s", "0.000000001s") to milliseconds,
+     * rounded UP: the provider said wait at least this long, so 1.9s is
+     * 1900ms and any positive fraction below a millisecond still waits 1ms.
+     * Rounding down would retry before the provider allowed it.
+     */
+    fun fractionalSecondsToMillis(wholeDigits: String, fractionDigits: String): Long {
+        val wholeMs = secondsToMillis(wholeDigits)
+        if (wholeMs == INDEFINITE_MS || fractionDigits.isEmpty()) return wholeMs
+        // First three fraction digits are whole milliseconds; any further
+        // non-zero digit is a sub-millisecond remainder that rounds up.
+        val millis = fractionDigits.take(3).padEnd(3, '0').toLong()
+        val remainder = fractionDigits.drop(3).any { it != '0' }
+        val fractionMs = millis + if (remainder) 1L else 0L
+        val sum = wholeMs + fractionMs
+        return if (sum < 0L) INDEFINITE_MS else sum
     }
 
     /** Milliseconds to wait, exactly as given; [INDEFINITE_MS] when unrepresentable; null when absent or unparsable. */
@@ -77,6 +97,8 @@ object TranslationErrorCode {
             error.provider.quotaId?.let { append('/').append(it) }
         }
         is ApiAuthException -> "AUTH_REJECTED"
+        is ProviderBadRequestException -> "BAD_REQUEST"
+        is ProviderTruncatedException -> "PROVIDER_TRUNCATED"
         is OnlineNotConfiguredException -> "ONLINE_NOT_CONFIGURED"
         is ProviderRefusedException -> "PROVIDER_REFUSED"
         is ProviderUnavailableException -> "PROVIDER_UNAVAILABLE"

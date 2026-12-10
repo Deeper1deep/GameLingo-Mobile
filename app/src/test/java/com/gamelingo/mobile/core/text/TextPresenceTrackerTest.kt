@@ -212,6 +212,20 @@ class TextPresenceTrackerTest {
         assertTrue(t.acceptTranslation("Get in the car rlght now"))
     }
 
+    @Test
+    fun `a changed number is still present but its result is not the old line`() {
+        val t = TextPresenceTracker()
+        shown(t, "Reach level 5")
+        // Presence: text is still on screen, so no miss/clear while the
+        // corrected line travels through the pipeline.
+        assertEquals(Decision.None, t.observe("Reach level 6", 600))
+        assertEquals(Decision.None, t.observe("Reach level 6", 1_200))
+        assertEquals(State.VISIBLE, t.state)
+        // Acceptance: a result for the changed line is not the tracked one.
+        assertFalse(t.acceptTranslation("Reach level 6"))
+        assertTrue(t.acceptTranslation("Reach level 5"))
+    }
+
     private fun assertCleared(original: String, decision: Decision) {
         assertTrue("expected Clear($original) but was $decision",
             decision is Decision.Clear && decision.original == original)

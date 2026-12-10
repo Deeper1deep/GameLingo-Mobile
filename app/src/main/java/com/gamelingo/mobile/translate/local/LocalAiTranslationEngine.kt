@@ -68,6 +68,10 @@ class LocalAiTranslationEngine @Inject constructor(
         if (runner != null && tokenizer != null) return
         loadMutex.withLock {
             if (runner != null && tokenizer != null) return
+            // Generation snapshot: a delete/re-download landing mid-load bumps
+            // it, and this load must then be discarded instead of warming
+            // sessions over files that are being replaced.
+            val generation = modelManager.generation(LocalModelManager.MODEL_MARIAN)
             val dir = modelManager.modelDir(LocalModelManager.MODEL_MARIAN)
                 ?: throw ModelNotInstalledException()
             val tokenizerFile = modelManager.modelFile(LocalModelManager.MODEL_MARIAN, TOKENIZER_FILE)
@@ -89,6 +93,9 @@ class LocalAiTranslationEngine @Inject constructor(
                         // A cancel landing here must not leave an opened runner
                         // nobody owns.
                         currentCoroutineContext().ensureActive()
+                        if (modelManager.generation(LocalModelManager.MODEL_MARIAN) != generation) {
+                            throw ModelNotInstalledException()
+                        }
                         runner = newRunner
                     } catch (failure: Throwable) {
                         runCatching { newRunner.close() }
@@ -99,6 +106,12 @@ class LocalAiTranslationEngine @Inject constructor(
                 releaseRunner()
                 tokenizer = null
                 throw cancelled
+            } catch (notInstalled: ModelNotInstalledException) {
+                // Model deleted/replaced mid-load: a routing signal for the
+                // chain, not a deterministic init failure (no poisoning).
+                releaseRunner()
+                tokenizer = null
+                throw notInstalled
             } catch (failure: Throwable) {
                 releaseRunner()
                 tokenizer = null
@@ -121,27 +134,40 @@ class LocalAiTranslationEngine @Inject constructor(
         val localRunner = runner ?: throw ModelNotInstalledException()
         return withContext(Dispatchers.Default) {
             withInference {
-                val inputIds = localTokenizer.encode(request.text)
+                // Long lines are chunked on sentence boundaries BEFORE they
+                // can hit the 480-token input or 128-token output limit, so
+                // nothing is silently cut. The chunk budget keeps expected
+                // Arabic output inside the decode budget; a chunk that still
+                // truncates is split smaller and retried (see translateChunk).
+                if (request.text.length > MAX_INPUT_CHARS) {
+                    throw SentencePieceTokenizer.InputTooLongException(
+                        request.text.length,
+                        MAX_INPUT_CHARS,
+                    )
+                }
+                val chunks = LocalTextChunker.chunk(
+                    request.text,
+                    MAX_CHUNK_INPUT_TOKENS,
+                ) { localTokenizer.tokenCount(it) }
+                if (chunks.isEmpty()) throw EmptyModelOutputException()
+                if (chunks.size > MAX_CHUNKS) {
+                    throw SentencePieceTokenizer.InputTooLongException(
+                        localTokenizer.tokenCount(request.text),
+                        MAX_CHUNK_INPUT_TOKENS * MAX_CHUNKS,
+                    )
+                }
                 // Captured once: the cancellation lambda is not a suspend
                 // context, so it reads the captured context's Job state.
                 val requestContext = currentCoroutineContext()
-                val decoder = GreedyDecoder(
-                    runner = localRunner,
-                    decoderStartId = DECODER_START_ID,
-                    eosId = EOS_ID,
-                    maxOutputTokens = MAX_OUTPUT_TOKENS,
-                    // Real cancellation: a timed-out or stopped request must
-                    // abort the decode loop, not run all 128 tokens while the
-                    // watchdog waits on a consumer that ignores cancel().
-                    isCancelled = { !requestContext.isActive },
-                )
-                val outputIds = try {
-                    decoder.generate(inputIds)
-                } catch (cancelled: GreedyDecoder.DecodeCancelledException) {
-                    throw CancellationException("decode cancelled", cancelled)
+                val msa = chunks.joinToString(" ") { chunk ->
+                    translateChunk(
+                        chunk,
+                        localTokenizer,
+                        localRunner,
+                        isCancelled = { !requestContext.isActive },
+                    )
                 }
                 currentCoroutineContext().ensureActive()
-                val msa = localTokenizer.decode(outputIds)
                 if (msa.isBlank()) {
                     throw EmptyModelOutputException()
                 }
@@ -162,6 +188,50 @@ class LocalAiTranslationEngine @Inject constructor(
                 TranslationResult(translatedText = out, engineId = tag)
             }
         }
+    }
+
+    /**
+     * Translates one chunk; on output truncation splits it on sentence/word
+     * boundaries at half the token budget and retries each half, so a dense
+     * chunk degrades to more inferences instead of a cut-off translation.
+     * A chunk that cannot be split further rethrows
+     * [GreedyDecoder.OutputTruncatedException] for the chain's fallback.
+     */
+    private fun translateChunk(
+        chunk: String,
+        localTokenizer: SentencePieceTokenizer,
+        localRunner: OrtOnnxRunner,
+        isCancelled: () -> Boolean,
+        depth: Int = 0,
+    ): String {
+        val decoder = GreedyDecoder(
+            runner = localRunner,
+            decoderStartId = DECODER_START_ID,
+            eosId = EOS_ID,
+            maxOutputTokens = MAX_OUTPUT_TOKENS,
+            // Real cancellation: a timed-out or stopped request must abort
+            // the decode loop, not run all 128 tokens while the watchdog
+            // waits on a consumer that ignores cancel().
+            isCancelled = isCancelled,
+        )
+        val outputIds = try {
+            decoder.generate(localTokenizer.encode(chunk))
+        } catch (cancelled: GreedyDecoder.DecodeCancelledException) {
+            throw CancellationException("decode cancelled", cancelled)
+        } catch (truncated: GreedyDecoder.OutputTruncatedException) {
+            if (depth >= MAX_SPLIT_DEPTH) throw truncated
+            val halves = LocalTextChunker.chunk(
+                chunk,
+                maxOf(8, localTokenizer.tokenCount(chunk) / 2),
+            ) { localTokenizer.tokenCount(it) }
+            if (halves.size < 2) throw truncated
+            return halves.joinToString(" ") { half ->
+                translateChunk(half, localTokenizer, localRunner, isCancelled, depth + 1)
+            }
+        }
+        val decoded = localTokenizer.decode(outputIds).trim()
+        if (decoded.isBlank()) throw EmptyModelOutputException()
+        return decoded
     }
 
     private fun releaseRunner() {
@@ -226,6 +296,22 @@ class LocalAiTranslationEngine @Inject constructor(
         private const val DECODER_START_ID = 62801
         private const val EOS_ID = 0
         private const val MAX_OUTPUT_TOKENS = 128
+
+        /**
+         * Input-token budget per chunk: well under the 480 encoder limit and
+         * sized so the Arabic decode normally fits the 128-token output
+         * budget without truncation.
+         */
+        private const val MAX_CHUNK_INPUT_TOKENS = 100
+
+        /** A line needing more chunks than this is not a subtitle: fail visibly. */
+        private const val MAX_CHUNKS = 32
+
+        /** Sanity cap before chunking: beyond this it is not a subtitle line. */
+        private const val MAX_INPUT_CHARS = 20_000
+
+        /** Truncation re-splits: 100 -> 50 -> 25 -> ~12 input tokens. */
+        private const val MAX_SPLIT_DEPTH = 3
     }
 }
 

@@ -128,7 +128,7 @@ class BatchWorkerTest {
         w.stop()
     }
 
-    @Test fun `a line older than the max age is dropped and counted, not silent`() = runTest {
+    @Test fun `forced cooldown waiting does not count against the max queue age`() = runTest {
         val singles = ConcurrentLinkedQueue<String>()
         val batches = ConcurrentLinkedQueue<List<String>>()
         var until = 100_000L
@@ -139,9 +139,10 @@ class BatchWorkerTest {
         runCurrent()
         advanceTimeBy(120_000L)
         runCurrent()
-        assertTrue(singles.isEmpty() && batches.isEmpty())
-        assertEquals(1, w.currentStatus().lostLines)
-        assertEquals(listOf("old" to "expired"), lost.toList())
+        // The provider made it wait 100s of its 30s budget: still translated.
+        assertEquals(listOf("old"), singles.toList())
+        assertEquals(0, w.currentStatus().lostLines)
+        assertTrue(lost.isEmpty())
         w.stop()
     }
 
@@ -168,7 +169,7 @@ class BatchWorkerTest {
         w.enqueue("b", 1, subtitleId = 2, generation = 1)
         runCurrent()
         assertTrue(singles.isEmpty() && batches.isEmpty())
-        advanceTimeBy(6_000L)
+        advanceTimeBy(600L)
         runCurrent()
         assertEquals(listOf(listOf("a", "b")), batches.toList())
         w.stop()

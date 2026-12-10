@@ -39,6 +39,7 @@ import com.gamelingo.mobile.core.capture.SubtitleBlockScorer
 import com.gamelingo.mobile.core.capture.shifted
 import com.gamelingo.mobile.core.capture.FrameChangeDetector
 import com.gamelingo.mobile.core.capture.RegionMapper
+import com.gamelingo.mobile.core.capture.OcrReadingOrder
 import com.gamelingo.mobile.core.capture.isDeadProjectionError
 import com.gamelingo.mobile.core.session.ResumeRequest
 import com.gamelingo.mobile.core.session.SessionError
@@ -104,6 +105,18 @@ class ScreenCaptureService : Service() {
     /** True once teardown has begun; stopCapture runs its body only once. */
     private val stopping = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /**
+     * Session generation: bumped on every start and every teardown claim.
+     * The capture loop, frame processing, display rebuilds and the async
+     * teardown all capture their generation and must still be current
+     * before publishing a line, rebuilding the surface, or touching session
+     * state, so work from a dead session can never act on the next one.
+     */
+    private val sessionGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** True when no teardown coroutine is still releasing resources. */
+    private val teardownDone = java.util.concurrent.atomic.AtomicBoolean(true)
+
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -167,9 +180,10 @@ class ScreenCaptureService : Service() {
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY) return
             val job = captureJob
-            if (job != null && job.isActive) {
+            if (job != null && job.isActive && !stopping.get()) {
+                val gen = sessionGeneration.get()
                 serviceScope.launch {
-                    runCatching { rebuildDisplayIfNeeded() }
+                    runCatching { rebuildDisplayIfNeeded(gen) }
                         .onFailure { Log.w(TAG, "display-change rebuild failed", it) }
                 }
             }
@@ -197,8 +211,11 @@ class ScreenCaptureService : Service() {
         if (mediaProjection != null) return // already running
         // A previous teardown nulls every field synchronously before its
         // guarded releases, so reaching this point means it is safe to run
-        // again; clear the flag so the next stop works.
+        // again; clear the flag so the next stop works. The new generation
+        // invalidates anything the previous session still has in flight
+        // (its teardown coroutine releases only its own captured resources).
         stopping.set(false)
+        val gen = sessionGeneration.incrementAndGet()
         ResumeRequest.onSessionStarting()
 
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
@@ -254,6 +271,7 @@ class ScreenCaptureService : Service() {
             // do not guess: OCR stays paused and the reason is recorded.
             serviceScope.launch {
                 delay(com.gamelingo.mobile.core.capture.AppWindowCapture.STARTUP_TIMEOUT_MILLIS)
+                if (sessionGeneration.get() != gen) return@launch
                 val state = com.gamelingo.mobile.core.capture.AppWindowCapture.startup(
                     reportedContentSize, com.gamelingo.mobile.core.capture.AppWindowCapture.STARTUP_TIMEOUT_MILLIS,
                 )
@@ -276,7 +294,7 @@ class ScreenCaptureService : Service() {
                     geoLog("geometry: onCapturedContentResize ${width}x$height (was $previous)")
                     if (previous != width to height && captureJob?.isActive == true) {
                         serviceScope.launch {
-                            runCatching { rebuildDisplayIfNeeded() }
+                            runCatching { rebuildDisplayIfNeeded(gen) }
                                 .onFailure { Log.w(TAG, "content-resize update failed", it) }
                         }
                     }
@@ -315,6 +333,7 @@ class ScreenCaptureService : Service() {
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                if (sessionGeneration.get() != gen) return@launch
                 Log.e(TAG, "settings collection failed", error)
                 CaptureHealth.onError("settings collection: ${error.javaClass.simpleName}")
                 TranslationSessionBus.onSessionError(SessionError.SETTINGS_UNAVAILABLE)
@@ -344,9 +363,9 @@ class ScreenCaptureService : Service() {
         CaptureHealth.onSessionStarted()
         lastStallReportAt = 0L
         startService(OverlayService.startIntent(this))
-        captureJob = serviceScope.launch { captureLoop() }
+        captureJob = serviceScope.launch { captureLoop(gen) }
         heartbeatJob?.cancel()
-        heartbeatJob = serviceScope.launch { presenceHeartbeat() }
+        heartbeatJob = serviceScope.launch { presenceHeartbeat(gen) }
     }
 
     /**
@@ -354,8 +373,8 @@ class ScreenCaptureService : Service() {
      * so after the subtitle vanishes nothing else would ever confirm the
      * absence. Four checks a second of a few comparisons is negligible.
      */
-    private suspend fun presenceHeartbeat() {
-        while (currentCoroutineContext().isActive) {
+    private suspend fun presenceHeartbeat(gen: Long) {
+        while (currentCoroutineContext().isActive && sessionGeneration.get() == gen) {
             delay(PRESENCE_HEARTBEAT_MS)
             if (TranslationSessionBus.onHeartbeat(System.currentTimeMillis())) {
                 resetLineGates.set(true)
@@ -430,10 +449,14 @@ class ScreenCaptureService : Service() {
      * the SAME VirtualDisplay (one per MediaProjection, as required) and swap
      * in a new ImageReader via setSurface.
      */
-    private suspend fun rebuildDisplayIfNeeded() {
+    private suspend fun rebuildDisplayIfNeeded(gen: Long) {
+        if (sessionGeneration.get() != gen || stopping.get()) return
         val projection = mediaProjection ?: return
         val latest = latestGeometry()
         displayMutex.withLock {
+            // A teardown (or a newer session) may have claimed the surface
+            // while this rebuild waited for the mutex: never rebuild then.
+            if (sessionGeneration.get() != gen || stopping.get()) return
             if (!DisplayGeometry.needsUpdate(currentGeometry, latest)) return
             if (currentGeometry != null && !DisplayGeometry.needsRebuild(currentGeometry, latest)) {
                 // Same frame size and rotation, but the captured-content or
@@ -624,9 +647,9 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    private suspend fun captureLoop() {
+    private suspend fun captureLoop(gen: Long) {
         migrationJob?.join()
-        while (serviceScope.isActive) {
+        while (serviceScope.isActive && sessionGeneration.get() == gen && !stopping.get()) {
             val tickStart = SystemClock.elapsedRealtime()
             // Settings come from the hot cache; only the very first ticks
             // (before the collector's first emission) fall back to a direct
@@ -643,7 +666,7 @@ class ScreenCaptureService : Service() {
                 break
             }
             try {
-                rebuildDisplayIfNeeded()
+                rebuildDisplayIfNeeded(gen)
                 // Geometry and reader are read together under the lock: a
                 // rotation rebuild can no longer swap the reader between
                 // the two reads, which would decode a new-size frame with the
@@ -663,7 +686,7 @@ class ScreenCaptureService : Service() {
                                 Log.d(TAG, "stale frame ${it.width}x${it.height} vs ${geometry.width}x${geometry.height}; dropped")
                             } else {
                                 CaptureHealth.onFrameAcquired()
-                                processFrame(it, geometry, settings)
+                                processFrame(it, geometry, settings, gen)
                             }
                         }
                     }
@@ -740,13 +763,18 @@ class ScreenCaptureService : Service() {
         image: Image,
         geometry: DisplayGeometry,
         settings: AppSettings,
+        gen: Long,
     ) {
+        if (sessionGeneration.get() != gen || stopping.get()) return
         val fullBitmap = PipelineTiming.timed("frame_decode") {
             image.toBitmap(geometry.width, geometry.height)
         }
         if (FrameSnapshotBus.wanted) {
-            runCatching { FrameSnapshotBus.publish(fullBitmap) }
-            FrameSnapshotBus.wanted = false
+            // publish() stores an independent copy (never fullBitmap itself,
+            // which the finally below recycles); keep asking until it lands.
+            if (runCatching { FrameSnapshotBus.publish(fullBitmap) }.getOrDefault(false)) {
+                FrameSnapshotBus.wanted = false
+            }
         }
         // Every bitmap this frame creates is released exactly once, whatever
         // happens below: the finally owns recycling, never the success path.
@@ -892,6 +920,10 @@ class ScreenCaptureService : Service() {
 
             val ocrStartNanos = System.nanoTime()
             var shiftedBlocks: List<com.gamelingo.mobile.core.capture.RecognizedBlock> = emptyList()
+            // What OCR actually read, for presence tracking. In smart mode
+            // this is not the scorer's verdict: the scorer rejecting every
+            // block does not mean the text left the screen.
+            var presenceText: String? = null
             // Experimental, user-chosen, OFF by default: with OFF this is the same bitmap as before.
             val ocrMode = com.gamelingo.mobile.capture.OcrExperiment.get(this@ScreenCaptureService)
             val ocrInput = com.gamelingo.mobile.capture.OcrExperiment.prepare(workingBitmap, ocrMode)
@@ -909,8 +941,9 @@ class ScreenCaptureService : Service() {
                     shiftedBlocks = accepted
                     blockDynamicsTracker.offer(accepted)
                     // The user chose this area: everything accepted inside it
-                    // is subtitle text, in its original line order.
-                    accepted.joinToString(" ") { it.text }
+                    // is subtitle text, in geometric reading order (line by
+                    // line, left to right), not recogniser arrival order.
+                    OcrReadingOrder.joinText(accepted).also { presenceText = it }
                 } else {
                     shiftedBlocks = shifted
                     val subtitle = SubtitleBlockScorer.selectSubtitle(
@@ -920,6 +953,9 @@ class ScreenCaptureService : Service() {
                         dynamics = blockDynamicsTracker,
                     )
                     blockDynamicsTracker.offer(shifted)
+                    presenceText = subtitle ?: OcrReadingOrder.joinText(
+                        shifted.filter { SubtitleBlockScorer.isReadable(it) },
+                    )
                     subtitle.orEmpty()
                 }
             } else {
@@ -951,10 +987,20 @@ class ScreenCaptureService : Service() {
                     ),
                 )
             }
+            // A teardown/newer session claimed the pipeline while OCR ran:
+            // this frame's result must not publish or clear anything.
+            if (sessionGeneration.get() != gen || stopping.get()) return
             // Presence first, before any early return: an EMPTY read is the
             // signal that the subtitle left the screen, and the dedupe and
             // stability gates below must not hide it from the lifecycle.
-            if (TranslationSessionBus.onTextObserved(text, System.currentTimeMillis())) {
+            // Presence observes what was READ (presenceText), not the
+            // scorer's selection, so a rejected-but-present line is not
+            // mistaken for a disappearance.
+            if (TranslationSessionBus.onTextObserved(
+                    TextNormalizer.normalize(presenceText ?: text),
+                    System.currentTimeMillis(),
+                )
+            ) {
                 deduplicator.reset()
                 stabilityTracker.reset()
             }
@@ -1064,17 +1110,42 @@ class ScreenCaptureService : Service() {
                 bytes[y * sampleWidth + x] = ((r + g + b) / 3).toByte()
             }
         }
-        scaled.recycle()
+        // createScaledBitmap returns the source itself when the size already
+        // matches; never recycle the caller's frame.
+        if (scaled !== this) scaled.recycle()
         return bytes
     }
 
     private fun stopCapture(reason: String) {
+        claimTeardown(reason, fromDestroy = false)
+    }
+
+    /**
+     * The one teardown path, shared by stopCapture and onDestroy. The first
+     * caller claims it (stop button, projection callback, OCR failure and
+     * onDestroy can all arrive together); later callers do nothing, so no
+     * component is ever released twice and the first reason is kept.
+     *
+     * Claiming bumps the session generation, invalidating the capture loop,
+     * in-flight frame processing and pending rebuilds, then snapshots and
+     * nulls every field synchronously. The releases themselves run behind
+     * the display mutex: a frame read or OCR pass in flight (the reading
+     * thread holds the mutex for the whole frame) finishes or observes
+     * cancellation before its surface is released.
+     *
+     * If a new session starts before this teardown finishes, the teardown
+     * still releases its own captured resources but touches no session
+     * state: no tracker resets, no bus stop, no stopSelf over the new
+     * session.
+     *
+     * @return true when this caller claimed the teardown.
+     */
+    private fun claimTeardown(reason: String, fromDestroy: Boolean): Boolean {
         com.gamelingo.mobile.core.capture.AppWindowCalibrationStore.clear()
         com.gamelingo.mobile.core.capture.AppWindowRegionStore.clear()
-        // Re-entry is expected: the stop button, the projection callback, an
-        // OCR failure and onDestroy can all arrive together. Only the first
-        // caller runs teardown, so the first caller's reason is the one kept.
-        if (!stopping.compareAndSet(false, true)) return
+        if (!stopping.compareAndSet(false, true)) return false
+        val gen = sessionGeneration.incrementAndGet()
+        teardownDone.set(false)
         CaptureHealth.onSessionStopped(reason)
         Log.i(TAG, "stopCapture: tearing down (reason=$reason)")
         runCatching { audioController.stop() }
@@ -1084,6 +1155,8 @@ class ScreenCaptureService : Service() {
         heartbeatJob = null
         settingsJob?.cancel()
         settingsJob = null
+        migrationJob?.cancel()
+        migrationJob = null
         cachedSettings = null
         runCatching {
             getSystemService(DisplayManager::class.java)
@@ -1102,26 +1175,40 @@ class ScreenCaptureService : Service() {
         val projection = mediaProjection
         mediaProjection = null
         currentGeometry = null
-        // Teardown ordered behind the display mutex: a frame read or OCR pass
-        // in flight finishes (or observes cancellation) before its surface is
-        // released, so no resource is freed while in use.
         serviceScope.launch {
-            displayMutex.withLock {
-                runCatching { display?.release() }
-                runCatching { reader?.close() }
+            try {
+                displayMutex.withLock {
+                    runCatching { display?.release() }
+                    runCatching { reader?.close() }
+                }
+                runCatching { projection?.stop() }
+                if (sessionGeneration.get() == gen) {
+                    // No newer session: this teardown owns the session state.
+                    frameChangeDetector.reset()
+                    stabilityTracker.reset()
+                    deduplicator.reset()
+                    failureTracker.reset()
+                    rebuildFailureTracker.reset()
+                    blockDynamicsTracker.reset()
+                    TranslationSessionBus.onSessionStopped()
+                    runCatching { stopService(OverlayService.startIntent(this@ScreenCaptureService)) }
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    stopSelf()
+                    teardownDone.set(true)
+                }
+            } finally {
+                // onDestroy must not cancel the scope out from under a
+                // teardown still waiting for the display mutex; the
+                // teardown itself cancels it once releases are done. A
+                // plain stopCapture leaves the scope alive for a restart
+                // on this same service instance.
+                if (fromDestroy && sessionGeneration.get() == gen) {
+                    teardownDone.set(true)
+                    serviceScope.cancel()
+                }
             }
-            runCatching { projection?.stop() }
-            frameChangeDetector.reset()
-            stabilityTracker.reset()
-            deduplicator.reset()
-            failureTracker.reset()
-            rebuildFailureTracker.reset()
-            blockDynamicsTracker.reset()
-            TranslationSessionBus.onSessionStopped()
-            runCatching { stopService(OverlayService.startIntent(this@ScreenCaptureService)) }
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            stopSelf()
         }
+        return true
     }
 
     /**
@@ -1230,24 +1317,21 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        // System kill or normal shutdown without a prior stopCapture: record it
-        // so diagnostics can tell "service destroyed" apart from a user stop.
-        if (stopping.compareAndSet(false, true)) {
-            CaptureHealth.onSessionStopped(CaptureHealth.StopReasons.SERVICE_DESTROYED)
+        // Same guarded teardown as stopCapture, under the same mutex: either
+        // path can run after the other, and none of these components
+        // tolerate a second release. Releasing the display/reader directly
+        // here used to race a frame read still holding them.
+        val claimed = claimTeardown(
+            CaptureHealth.StopReasons.SERVICE_DESTROYED,
+            fromDestroy = true,
+        )
+        if (!claimed && teardownDone.get()) {
+            // Teardown already finished: nothing is using the scope.
+            serviceScope.cancel()
         }
-        // Same guarded teardown as stopCapture: either path can run after the
-        // other, and none of these components tolerate a second release.
-        runCatching { audioController.stop() }
-        runCatching { captureJob?.cancel() }
-        runCatching { settingsJob?.cancel() }
-        runCatching {
-            getSystemService(DisplayManager::class.java)
-                ?.unregisterDisplayListener(displayListener)
-        }
-        runCatching { virtualDisplay?.release() }
-        runCatching { imageReader?.close() }
-        runCatching { mediaProjection?.stop() }
-        serviceScope.cancel()
+        // Otherwise a teardown coroutine is still releasing resources
+        // behind the display mutex; it owns the scope until it finishes
+        // (and cancels it then only if it was claimed from onDestroy).
         super.onDestroy()
     }
 

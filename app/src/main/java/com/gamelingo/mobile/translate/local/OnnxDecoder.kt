@@ -44,13 +44,29 @@ class GreedyDecoder(
 
     class DecodeCancelledException : Exception("decode_cancelled")
 
-    /** Returns the generated token ids WITHOUT the leading start token or trailing EOS. */
+    /**
+     * The output budget ran out before EOS: the decode is a truncated
+     * half-translation. Thrown (never returned as if complete) so the caller
+     * can split the input smaller or fall back to another engine. This is a
+     * per-line failure, NOT a deterministic engine failure: it must not
+     * poison the engine.
+     */
+    class OutputTruncatedException(val partialTokens: Int, val maxOutputTokens: Int) :
+        Exception("local_output_truncated: $partialTokens tokens without EOS (budget $maxOutputTokens)")
+
+    /**
+     * Returns the generated token ids WITHOUT the leading start token or
+     * trailing EOS. Throws [OutputTruncatedException] when the budget is
+     * exhausted without EOS instead of silently returning a cut-off result.
+     */
     fun generate(inputIds: IntArray): IntArray {
         val encoderState = runner.encode(inputIds)
         try {
             val prefix = ArrayList<Int>(16)
             prefix.add(decoderStartId)
-            repeat(maxOutputTokens) {
+            // One probe step past the budget: output of exactly
+            // maxOutputTokens followed by EOS is complete, not truncated.
+            repeat(maxOutputTokens + 1) { step ->
                 if (isCancelled()) throw DecodeCancelledException()
                 val logits = runner.decodeStep(encoderState, prefix.toIntArray())
                 var argmax = 0
@@ -62,9 +78,12 @@ class GreedyDecoder(
                     }
                 }
                 if (argmax == eosId) return prefix.drop(1).toIntArray()
+                if (step == maxOutputTokens) {
+                    throw OutputTruncatedException(prefix.size - 1, maxOutputTokens)
+                }
                 prefix.add(argmax)
             }
-            return prefix.drop(1).toIntArray()
+            error("unreachable: probe step either returns EOS or throws")
         } finally {
             // The encoder output holds native tensors; release them on every
             // path (success, EOS, cancellation, engine error) or each request

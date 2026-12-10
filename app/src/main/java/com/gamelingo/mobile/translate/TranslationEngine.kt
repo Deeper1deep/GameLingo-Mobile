@@ -5,7 +5,11 @@ data class TranslationRequest(
     val text: String,
     /** Previous original lines, oldest first. Kept short: never the whole dialogue. */
     val contextLines: List<String> = emptyList(),
-    /** Character names seen so far, kept consistent across translations. */
+    /**
+     * Speaker names explicitly labelled in the context/current line
+     * ("Niko: ..."), extracted by [SpeakerNameExtractor]; empty when no line
+     * labels its speaker. Never guessed from capitalised words.
+     */
     val characterNames: List<String> = emptyList(),
     /** Gaming terms with their established renderings for the target mode. */
     val glossary: Map<String, String> = emptyMap(),
@@ -43,10 +47,17 @@ interface TranslationEngine {
     /** Stable identifier recorded in the translation history. */
     val engineId: String
 
-    /** Downloads models or warms up as needed. Idempotent. */
+    /**
+     * Downloads models or warms up as needed. Idempotent and safe to call
+     * concurrently with [translate]: the coordinator calls it once when a
+     * session starts, OUTSIDE any single line's timeout, so the first line
+     * does not pay the whole model-load/download cost. A failure here must
+     * not kill the session; the first real request (or its fallback) is
+     * still attempted through the normal path.
+     */
     suspend fun ensureReady()
 
-    /** Translates [request.text] into natural Egyptian colloquial Arabic. */
+    /** Translates [request.text] for [TranslationLanguages.CURRENT] (EN to Arabic). */
     suspend fun translate(request: TranslationRequest): TranslationResult
 
     /**

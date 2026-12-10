@@ -1,5 +1,6 @@
 package com.gamelingo.mobile.translate
 
+import com.gamelingo.mobile.core.system.NetworkMonitor
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.AppSettings
 import com.gamelingo.mobile.data.settings.SettingsRepository
@@ -46,6 +47,19 @@ class HybridTranslationEngine @Inject constructor(
     private val settingsRepository: SettingsRepository,
 ) : TranslationEngine {
 
+    /** Field-injected so manual construction in tests needs no Android context. */
+    @Inject lateinit var networkMonitor: NetworkMonitor
+
+    /**
+     * True while the device reports a network with internet capability.
+     * Checked per request (never latched), so AUTO goes local the moment
+     * connectivity drops and returns online by itself when it comes back.
+     * Injectable for tests; uninitialised (manual construction) reads online.
+     */
+    var networkOnline: () -> Boolean = {
+        if (::networkMonitor.isInitialized) networkMonitor.isOnlineNow() else true
+    }
+
     override val engineId: String = ENGINE_ID
 
     /** Wall-clock time until which AUTO skips the online engine. */
@@ -80,8 +94,47 @@ class HybridTranslationEngine @Inject constructor(
      */
     var autoSoftTimeoutMs: Long = DEFAULT_AUTO_SOFT_TIMEOUT_MS
 
-    /** Engines warm up lazily on first use. */
-    override suspend fun ensureReady() = Unit
+    /**
+     * Warms the engine the next line would actually use under current
+     * settings, so session start pays model load (and surfaces consent /
+     * configuration errors) up front instead of on the first subtitle:
+     * LOCAL and AUTO-with-local-model warm the on-device chain, ONLINE warms
+     * the online engine (or fails visibly when unconfigured, like
+     * [translate]), and AUTO without a local model or cloud access warms
+     * ML Kit - whose own ensureReady refuses a metered model download
+     * without consent. Poison/session reset stays explicit on the chain
+     * (resetForNewSession); warm-up alone never unbans a broken engine.
+     */
+    /** Session boundary for the local chain; call once when a session starts. */
+    fun resetLocalEnginesForNewSession() = localChain.resetForNewSession()
+
+    override suspend fun ensureReady() {
+        val settings = settingsRepository.settings.first()
+        val cloudAllowed =
+            settings.cloudTranslationOptIn && settings.onlineApiKey.isNotBlank()
+        when (settings.aiMode) {
+            AiMode.LOCAL -> warmLocalChain()
+            AiMode.ONLINE ->
+                if (!cloudAllowed) throw OnlineNotConfiguredException()
+                else onlineEngine.ensureReady()
+            AiMode.AUTO -> when {
+                localChain.hasLocalAiModel() -> warmLocalChain()
+                cloudAllowed && networkOnline() && !inCooldown() ->
+                    onlineEngine.ensureReady()
+                else -> localEngine.ensureReady()
+            }
+        }
+    }
+
+    /**
+     * The chain is a [TranslationEngine] in production; the router interface
+     * itself has no warm-up, so a non-engine router (tests) falls back to
+     * warming the plain local engine.
+     */
+    private suspend fun warmLocalChain() {
+        val chain = localChain as? TranslationEngine
+        if (chain != null) chain.ensureReady() else localEngine.ensureReady()
+    }
 
     override suspend fun translate(request: TranslationRequest): TranslationResult {
         val settings = settingsRepository.settings.first()
@@ -90,10 +143,15 @@ class HybridTranslationEngine @Inject constructor(
         return when (settings.aiMode) {
             AiMode.LOCAL -> localChain.translate(request)
             AiMode.ONLINE ->
-                if (cloudAllowed) {
-                    translateOnlineWithRetry(request)
-                } else {
+                if (!cloudAllowed) {
                     throw OnlineNotConfiguredException()
+                } else if (!networkOnline()) {
+                    // No usable network: fail at once instead of burning the
+                    // retry budget and the gate's per-minute allowance on
+                    // requests that cannot leave the device.
+                    throw java.io.IOException("no network connection")
+                } else {
+                    translateOnlineWithRetry(request)
                 }
             AiMode.AUTO ->
                 if (localChain.hasLocalAiModel()) {
@@ -113,9 +171,15 @@ class HybridTranslationEngine @Inject constructor(
     override suspend fun translateBatch(requests: List<TranslationRequest>): List<String?>? {
         val settings = settingsRepository.settings.first()
         val cloudAllowed = settings.cloudTranslationOptIn && settings.onlineApiKey.isNotBlank()
+        if (settings.aiMode == AiMode.ONLINE && cloudAllowed && !networkOnline()) {
+            throw java.io.IOException("no network connection")
+        }
         val online = when (settings.aiMode) {
             AiMode.ONLINE -> cloudAllowed
-            AiMode.AUTO -> cloudAllowed && !localChain.hasLocalAiModel() && !inCooldown()
+            // Offline AUTO has no batch path: the caller goes local at once
+            // instead of waiting on a network that is not there.
+            AiMode.AUTO -> cloudAllowed && networkOnline() &&
+                !localChain.hasLocalAiModel() && !inCooldown()
             AiMode.LOCAL -> false
         }
         if (!online) return null
@@ -150,12 +214,56 @@ class HybridTranslationEngine @Inject constructor(
             AiMode.AUTO ->
                 if (localChain.hasLocalAiModel()) {
                     localChain.plannedLocalEngineId()
-                } else if (cloudAllowed && !inCooldown()) {
+                } else if (cloudAllowed && networkOnline() && !inCooldown()) {
                     GeminiTranslationEngine.ENGINE_ID
                 } else {
                     MlKitTranslationEngine.ENGINE_ID
                 }
         }
+    }
+
+    /**
+     * True when the next request would actually go to the online engine
+     * under [settings]: the worker applies its cooldown/budget waits only
+     * then, so LOCAL lines (and AUTO lines that will answer on-device)
+     * never wait for a provider they will not call.
+     */
+    fun willUseOnline(settings: AppSettings, ignoreCooldown: Boolean = false): Boolean {
+        val cloudAllowed = settings.cloudTranslationOptIn && settings.onlineApiKey.isNotBlank()
+        return when (settings.aiMode) {
+            AiMode.LOCAL -> false
+            AiMode.ONLINE -> cloudAllowed && networkOnline()
+            // ignoreCooldown: a quota cooldown is exactly when the caller
+            // must know these lines are online-bound and waiting, not local.
+            AiMode.AUTO -> cloudAllowed && networkOnline() &&
+                !localChain.hasLocalAiModel() && (ignoreCooldown || !inCooldown())
+        }
+    }
+
+    /** The engine a forced-local answer would come from right now. */
+    fun localPlannedEngineId(): String =
+        if (localChain.hasLocalAiModel()) {
+            localChain.plannedLocalEngineId()
+        } else {
+            MlKitTranslationEngine.ENGINE_ID
+        }
+
+    /**
+     * On-device only, whatever the mode: the batch fallback after an online
+     * failure must not re-ask Gemini for the same lines it just failed on.
+     */
+    suspend fun translateLocalOnly(request: TranslationRequest): TranslationResult =
+        if (localChain.hasLocalAiModel()) localChain.translate(request)
+        else localEngine.translate(request)
+
+    /**
+     * The coordinator's batch timeout cancelled the online call before this
+     * engine could classify it: record the same cooldown a 5xx would earn,
+     * so the next lines go local instead of re-asking a hanging provider.
+     */
+    fun noteOnlineTimeout() {
+        val until = now() + cooldownMs
+        onlineCooldownUntil.accumulateAndGet(until) { a, b -> maxOf(a, b) }
     }
 
     /**
@@ -174,7 +282,7 @@ class HybridTranslationEngine @Inject constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (localError: Exception) {
-            if (cloudAllowed && settings.autoOnlineFallback && !inCooldown()) {
+            if (cloudAllowed && settings.autoOnlineFallback && networkOnline() && !inCooldown()) {
                 try {
                     translateOnlineWithRetry(request)
                 } catch (onlineError: Exception) {
@@ -195,9 +303,21 @@ class HybridTranslationEngine @Inject constructor(
      * from the provider extends (never shortens) the cooldown.
      */
     private fun coolDownOnlineIfNeeded(error: Throwable?) {
-        if (error !is QuotaExceededException && error !is ProviderUnavailableException) return
-        // The app's own budget refusal says nothing about the provider: no online cooldown for it.
-        if (error is QuotaExceededException && error.localBudget) return
+        // Only failures that say something about the provider or the network
+        // cool the online engine down: quota, 5xx and transport errors. A
+        // refusal/truncation is about one line, a 400 about one request and
+        // a key error about the key: none of them earns a 60s online pause
+        // for the lines behind it.
+        val coolsDown = when (error) {
+            is QuotaExceededException -> !error.localBudget
+            is ProviderRefusedException, is ProviderBadRequestException,
+            is ApiAuthException, is OnlineNotConfiguredException,
+            is BatchMisalignedException -> false
+            is ProviderUnavailableException -> true
+            is java.io.IOException -> true
+            else -> false
+        }
+        if (!coolsDown) return
         val hintMs = (error as? QuotaExceededException)?.retryAfterMs ?: 0L
         val wait = maxOf(cooldownMs, hintMs)
         val until = now() + wait
@@ -208,7 +328,7 @@ class HybridTranslationEngine @Inject constructor(
         request: TranslationRequest,
         cloudAllowed: Boolean,
     ): TranslationResult {
-        if (!cloudAllowed || inCooldown()) return localEngine.translate(request)
+        if (!cloudAllowed || !networkOnline() || inCooldown()) return localEngine.translate(request)
 
         // Online starts immediately; the local engine joins after the soft
         // timeout and the first success wins. Online failures before that
@@ -303,9 +423,16 @@ class HybridTranslationEngine @Inject constructor(
         }
     }
 
-    /** Quota and key errors are final; network and 5xx errors can heal. */
+    /**
+     * Quota, key, bad-request and refusal/truncation errors are final for
+     * this request: asking again identically cannot heal them (and a
+     * refusal retry just burns quota). Network and 5xx errors can heal.
+     * Order matters: refusal is a ProviderUnavailable subclass.
+     */
     private fun isTransient(error: Exception): Boolean = when (error) {
-        is QuotaExceededException, is ApiAuthException, is OnlineNotConfiguredException -> false
+        is QuotaExceededException, is ApiAuthException, is OnlineNotConfiguredException,
+        is ProviderRefusedException, is ProviderBadRequestException,
+        is BatchMisalignedException -> false
         is ProviderUnavailableException -> true
         is java.io.IOException -> true
         else -> false

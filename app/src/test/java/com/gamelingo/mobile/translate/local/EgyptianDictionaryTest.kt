@@ -20,7 +20,7 @@ class EgyptianDictionaryTest {
     @Test
     fun `whole-line override fires on punctuation-insensitive match`() {
         assertEquals("يا نهار ابيض!", dictionary.toEgyptian("holy shit!", "يا إلهي!"))
-        // Case-insensitive but punctuation-exact: the no-exclamation variant is its own override.
+        // Punctuation-insensitive matching, but the source's terminal mark is kept.
         assertEquals("يا نهار ابيض", dictionary.toEgyptian("Holy shit", "يا إلهي!"))
     }
 

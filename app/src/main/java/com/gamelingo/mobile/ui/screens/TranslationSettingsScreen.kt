@@ -60,15 +60,18 @@ fun TranslationSettingsContent(
     SettingsColumn {
         SectionHeader(stringResource(R.string.tr_languages_title))
         GlCard {
+            // Labels and the scope notice come from the central pair
+            // definition, so the UI can never promise a language the
+            // engines/OCR do not actually support.
             InfoRow(
                 label = stringResource(R.string.tr_source),
-                value = stringResource(R.string.tr_source_value),
+                value = com.gamelingo.mobile.translate.TranslationLanguages.CURRENT.sourceLabelAr,
             )
             InfoRow(
                 label = stringResource(R.string.tr_target),
-                value = stringResource(R.string.tr_target_value),
+                value = com.gamelingo.mobile.translate.TranslationLanguages.CURRENT.targetLabelAr,
             )
-            HintText(stringResource(R.string.tr_fixed_hint))
+            HintText(com.gamelingo.mobile.translate.TranslationLanguages.SCOPE_NOTICE_AR)
         }
 
         // Arabic style: one persisted choice, applied to every engine and

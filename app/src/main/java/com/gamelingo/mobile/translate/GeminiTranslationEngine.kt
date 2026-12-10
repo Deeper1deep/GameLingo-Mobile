@@ -60,7 +60,7 @@ class GeminiTranslationEngine @Inject constructor(
                         ),
                         generationConfig = GeminiGenerationConfig(
                             temperature = TEMPERATURE,
-                            maxOutputTokens = MAX_OUTPUT_TOKENS,
+                            maxOutputTokens = maxOutputTokensFor(request.text.length),
                         ),
                         // Game dialogue carries profanity and violence the
                         // translation must PRESERVE, never soften or drop. The
@@ -85,7 +85,7 @@ class GeminiTranslationEngine @Inject constructor(
         // sentence as if complete shows the user a wrong line. Treat it as a
         // provider failure so the chain degrades visibly to a full answer.
         if (finishReason == FINISH_MAX_TOKENS) {
-            throw ProviderRefusedException("Gemini truncated the translation (MAX_TOKENS)")
+            throw ProviderTruncatedException("Gemini truncated the translation (MAX_TOKENS)")
         }
         if (finishReason != null && finishReason != FINISH_STOP) {
             // SAFETY / RECITATION / OTHER: the line was refused. With
@@ -93,11 +93,13 @@ class GeminiTranslationEngine @Inject constructor(
             // visibly instead of passing silence off as a translation.
             throw ProviderRefusedException("Gemini refused the line ($finishReason)")
         }
+        // The answer may arrive split over several parts; taking only the
+        // first silently served a fragment as the whole translation.
         val translated = candidate
             ?.content
             ?.parts
-            ?.firstOrNull()
-            ?.text
+            ?.mapNotNull { it.text }
+            ?.joinToString("")
             ?.trim()
         if (translated.isNullOrEmpty()) {
             throw IOException("Gemini returned no translation")
@@ -121,9 +123,15 @@ class GeminiTranslationEngine @Inject constructor(
         val hints = requests.withIndex()
             .filter { it.value.understandingHints.isNotBlank() }
             .associate { (it.index + 1) to it.value.understandingHints }
-        val system = PromptComposer.systemPrompt(first.arabicMode, requests.joinToString("\n") { it.text }) +
-            BatchFormat.SYSTEM_SUFFIX
-        val user = BatchFormat.userPrompt(requests.map { it.text }, first.contextLines, glossary, hints)
+        val system = PromptComposer.batchSystemPrompt(first.arabicMode, requests.map { it.text })
+        val user = BatchFormat.userPrompt(
+            lines = requests.map { it.text },
+            contextLines = first.contextLines,
+            glossary = glossary,
+            hints = hints,
+            lineContexts = requests.map { it.contextLines },
+            characterNames = requests.flatMap { it.characterNames },
+        )
 
         val response = gate.run {
             val answer = try {
@@ -135,7 +143,10 @@ class GeminiTranslationEngine @Inject constructor(
                         contents = listOf(GeminiContent(role = "user", parts = listOf(GeminiPart(user)))),
                         generationConfig = GeminiGenerationConfig(
                             temperature = TEMPERATURE,
-                            maxOutputTokens = BatchFormat.maxOutputTokens(requests.size),
+                            maxOutputTokens = BatchFormat.maxOutputTokens(
+                                requests.size,
+                                requests.sumOf { it.text.length },
+                            ),
                         ),
                         safetySettings = SAFETY_SETTINGS,
                     ),
@@ -149,12 +160,14 @@ class GeminiTranslationEngine @Inject constructor(
         val candidate = response.candidates?.firstOrNull()
         val finishReason = candidate?.finishReason
         if (finishReason == FINISH_MAX_TOKENS) {
-            throw BatchMisalignedException("Gemini truncated the batch (MAX_TOKENS)")
+            // Truncation, not misalignment: re-asking line by line online
+            // would burn requests on the same budget problem.
+            throw ProviderTruncatedException("Gemini truncated the batch (MAX_TOKENS)")
         }
         if (finishReason != null && finishReason != FINISH_STOP) {
             throw ProviderRefusedException("Gemini refused the batch ($finishReason)")
         }
-        val raw = candidate?.content?.parts?.firstOrNull()?.text.orEmpty()
+        val raw = candidate?.content?.parts?.mapNotNull { it.text }?.joinToString("").orEmpty()
         val entries = BatchFormat.parseEntries(raw, requests.map { it.text })
         if (entries == null || entries.all { it == null }) {
             throw BatchMisalignedException("Gemini batch answer had no usable entry for ${requests.size} lines")
@@ -168,8 +181,16 @@ class GeminiTranslationEngine @Inject constructor(
         /** Free-tier Flash-Lite model, fast and free within AI Studio limits. */
         const val MODEL = "gemini-3.5-flash-lite"
         const val ENGINE_ID = "gemini-flash-lite"
-        const val TEMPERATURE = 0.4
-        const val MAX_OUTPUT_TOKENS = 256
+        /** Low: translation wants the faithful rendering, not a creative one. */
+        const val TEMPERATURE = 0.15
+
+        /**
+         * Output budget proportional to the source line: a fixed 256 tokens
+         * truncated long dialogue and was pure headroom on short barks.
+         * Roughly two tokens per source character, bounded both ways.
+         */
+        fun maxOutputTokensFor(sourceChars: Int): Int =
+            (96 + sourceChars * 2).coerceIn(128, 1_024)
         private const val FINISH_STOP = "STOP"
         private const val FINISH_MAX_TOKENS = "MAX_TOKENS"
 
@@ -198,8 +219,10 @@ class GeminiTranslationEngine @Inject constructor(
                     provider = info,
                 )
             }
-            HTTP_BAD_REQUEST, HTTP_UNAUTHORIZED, HTTP_FORBIDDEN ->
+            HTTP_UNAUTHORIZED, HTTP_FORBIDDEN ->
                 ApiAuthException("Gemini rejected the API key (${error.code()})")
+            HTTP_BAD_REQUEST ->
+                ProviderBadRequestException("Gemini rejected the request (400)")
             in HTTP_SERVER_ERROR_START..HTTP_SERVER_ERROR_END ->
                 ProviderUnavailableException("Gemini unavailable (${error.code()})")
             else -> IOException("Gemini HTTP ${error.code()}")
@@ -212,8 +235,10 @@ class GeminiTranslationEngine @Inject constructor(
                     "Gemini quota ($code)",
                     provider = ProviderErrorInfo.parse("\"status\":\"${status.orEmpty()}\""),
                 )
-            HTTP_BAD_REQUEST, HTTP_UNAUTHORIZED, HTTP_FORBIDDEN ->
+            HTTP_UNAUTHORIZED, HTTP_FORBIDDEN ->
                 ApiAuthException("Gemini key error ($code)")
+            HTTP_BAD_REQUEST ->
+                ProviderBadRequestException("Gemini rejected the request ($code)")
             in HTTP_SERVER_ERROR_START..HTTP_SERVER_ERROR_END ->
                 ProviderUnavailableException("Gemini unavailable ($code)")
             else -> IOException("Gemini API error $code")

@@ -29,14 +29,31 @@ class QuotaExceededException(
 open class ProviderUnavailableException(message: String) : IOException(message)
 
 /**
- * The provider answered but refused or truncated the line (safety block,
- * MAX_TOKENS). Still a provider failure for routing, but reported as its own
- * state instead of being mislabelled as a network problem.
+ * The provider answered but refused the line (safety block and friends).
+ * Still a provider failure for routing, but reported as its own state
+ * instead of being mislabelled as a network problem. A refusal is about
+ * THIS line: it is never retried automatically and never cools the online
+ * engine down for the lines behind it.
  */
-class ProviderRefusedException(message: String) : ProviderUnavailableException(message)
+open class ProviderRefusedException(message: String) : ProviderUnavailableException(message)
 
-/** The API key was rejected (HTTP 400/401/403): wrong, expired or blocked. */
+/**
+ * The provider cut the answer off at the output-token limit (MAX_TOKENS).
+ * Half a sentence is not a translation, and asking again with the same
+ * budget would truncate again: no automatic retry, no online cooldown.
+ */
+class ProviderTruncatedException(message: String) : ProviderRefusedException(message)
+
+/** The API key was rejected (HTTP 401/403): wrong, expired or blocked. */
 class ApiAuthException(message: String) : IOException(message)
+
+/**
+ * The provider rejected the REQUEST itself (HTTP 400 INVALID_ARGUMENT):
+ * a malformed or unsupported request, not a key problem. Telling the user
+ * to fix their key would send them to the wrong place, and retrying the
+ * identical request cannot heal it.
+ */
+class ProviderBadRequestException(message: String) : IOException(message)
 
 /**
  * The engine answered twice (the second time with reduced context) and both

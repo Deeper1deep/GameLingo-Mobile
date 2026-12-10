@@ -1,6 +1,7 @@
 package com.gamelingo.mobile.translate
 
 import com.gamelingo.mobile.core.context.ContextMemory
+import com.gamelingo.mobile.core.session.EngineWarmupState
 import com.gamelingo.mobile.core.session.RequestState
 import com.gamelingo.mobile.core.session.SessionNotice
 import com.gamelingo.mobile.core.session.SessionState
@@ -18,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -55,10 +57,36 @@ class TranslationCoordinator @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val started = AtomicBoolean(false)
 
-    /** Test support: end this coordinator's collectors so it cannot keep consuming the shared bus. */
+    /** In-flight session-start warm-up, if any; cancelled when the session stops. */
+    @Volatile private var warmupJob: Job? = null
+
+    /** Session generation already warmed/warming, so a repeat RUNNING never re-warms. */
+    @Volatile private var warmedGeneration: Long = TranslationSessionBus.NO_ID
+
+    /** Last user timeout seen, so the worker watchdog can size its deadline. */
+    @Volatile private var lastKnownTimeoutMs: Long = 0L
+
+    /**
+     * Test support: end this coordinator's collectors so it cannot keep
+     * consuming the shared bus, WAITING for them to actually finish.
+     * A fire-and-forget cancel let a dying collector keep the shared
+     * ocrLineCollectors count above zero, so the next test's
+     * "collector subscribed" wait could pass on this stale collector
+     * and its lines were emitted before the new collector subscribed.
+     * The history scope is joined too: its saves must not leak into
+     * the next test either.
+     */
     internal fun shutdownForTest() {
-        worker?.stop()
-        scope.cancel()
+        val jobs = listOfNotNull(
+            scope.coroutineContext[Job],
+            historyScope.coroutineContext[Job],
+            warmupJob,
+        )
+        kotlinx.coroutines.runBlocking {
+            worker?.stop()
+            jobs.forEach { it.cancel() }
+            jobs.forEach { it.join() }
+        }
     }
     private fun sourceOf(subtitleId: Long): com.gamelingo.mobile.core.context.ContextMemory.Source = when {
         subtitleId == 0L -> com.gamelingo.mobile.core.context.ContextMemory.Source.UNKNOWN
@@ -89,6 +117,10 @@ class TranslationCoordinator @Inject constructor(
             queueCapacity = BACKLOG_CAPACITY,
             maxQueueAgeMs = BACKLOG_MAX_AGE_MS,
             cooldownRemainingMs = { OnlineRequestGate.shared.remainingMs() },
+            // Provider waits apply only to lines that will really go online:
+            // LOCAL/AUTO-on-device lines and cache hits pass immediately.
+            goesOnline = { goesOnline(it) },
+            requestTimeoutMs = { lastKnownTimeoutMs },
             isRelevant = { r ->
                 TranslationSessionBus.state.value == SessionState.RUNNING &&
                     (r.generation == TranslationSessionBus.NO_ID ||
@@ -138,8 +170,12 @@ class TranslationCoordinator @Inject constructor(
                         // Starting a session is the deliberate recovery from an indefinite block.
                         OnlineRequestGate.shared.clearIndefiniteBlock()
                         translationWorker.start()
+                        warmUpEngine()
                     }
                     SessionState.STOPPED -> {
+                        warmupJob?.cancel()
+                        warmupJob = null
+                        warmedGeneration = TranslationSessionBus.NO_ID
                         translationWorker.stop()
                         contextMemory.clear()
                     }
@@ -150,12 +186,48 @@ class TranslationCoordinator @Inject constructor(
     }
 
     /**
+     * Warms the selected engine (model load/download) as soon as a session
+     * starts, in parallel with capture and OUTSIDE any line's request
+     * timeout: the first subtitle must not pay the whole warm-up cost, and
+     * capture must not wait for it either. Progress is published on the bus
+     * so the session screen can say the engine is still preparing. A failed
+     * warm-up is a visible state, not a dead session: lines still go through
+     * the normal path, where the engine retries or a fallback answers.
+     * No timeout is imposed here on purpose — a first model download may
+     * legitimately take minutes, and cancelling it would restart it on the
+     * first line; the WARMING state stays honest meanwhile.
+     */
+    private fun warmUpEngine() {
+        val generation = TranslationSessionBus.currentGeneration()
+        if (warmedGeneration == generation) return
+        warmedGeneration = generation
+        hybridEngine.resetLocalEnginesForNewSession()
+        warmupJob?.cancel()
+        TranslationSessionBus.onEngineWarmup(EngineWarmupState.WARMING, generation)
+        // IO: first warm-up may re-hash a multi-GB model once after an app update.
+        warmupJob = scope.launch(Dispatchers.IO) {
+            try {
+                hybridEngine.ensureReady()
+                TranslationSessionBus.onEngineWarmup(EngineWarmupState.READY, generation)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                TranslationSessionBus.onEngineWarmup(EngineWarmupState.FAILED, generation)
+            }
+        }
+    }
+
+    /**
      * Translates one queued line: cache, engine call with the user's
      * timeout, publication, history. Failures are surfaced to the bus and
      * then rethrown so the worker can classify them into a [RequestState];
      * a cancellation (session stop or worker recovery) always propagates.
      */
-    private suspend fun processRequest(queued: QueuedRequest, includeOffscreen: Boolean = false): ProcessorOutcome {
+    private suspend fun processRequest(
+        queued: QueuedRequest,
+        includeOffscreen: Boolean = false,
+        forceLocal: Boolean = false,
+    ): ProcessorOutcome {
         // OCR clean-up is its own step, before translation and before the
         // cache key: only safe fixes (whitespace, doubled capture, "|" for
         // "I"); anything uncertain stays exactly as read.
@@ -181,24 +253,12 @@ class TranslationCoordinator @Inject constructor(
         if (lastContextMode != null && lastContextMode != arabicMode) contextMemory.clear()
         lastContextMode = arabicMode
         val contextLines = contextMemory.select(request.text, settings.contextLines, MAX_CONTEXT_CHARS, sourceOf(request.subtitleId))
-        val plannedEngine = hybridEngine.plannedEngineId()
-        val cacheContext = CacheContext(
-            aiMode = settings.aiMode,
-            plannedEngineId = plannedEngine,
-            arabicMode = arabicMode,
-            promptVersion = ArabicStylePrompt.promptVersionFor(arabicMode),
-            contextSignature = CacheContext.signatureOf(contextLines),
-            // A model or dictionary update changes the output for the same
-            // input; key on both so an update never serves pre-update entries.
-            modelVersion = installedVersionFor(plannedEngine),
-            dictionaryVersion = dictionaryHolder.get().version,
-            understandingVersion = understandingHolder.get().version,
-            // The user's pinned terms change the prompt, so they are part of
-            // the cache key: adding or editing a term never serves old lines.
-            glossarySignature = CacheContext.glossarySignatureOf(
-                settings.userGlossaryTerms.map { it.en to it.ar },
-            ),
-        )
+        lastKnownTimeoutMs = settings.requestTimeoutSec * MILLIS_PER_SECOND
+        // A forced-local line (batch fallback after an online failure) keys
+        // its cache on the local engine it will really use.
+        val plannedEngine = if (forceLocal) hybridEngine.localPlannedEngineId()
+        else hybridEngine.plannedEngineId()
+        val cacheContext = cacheContextFor(settings, arabicMode, plannedEngine, contextLines)
 
         if (settings.cacheEnabled) {
             cache.get(request.text, cacheContext)?.let { hit ->
@@ -228,6 +288,9 @@ class TranslationCoordinator @Inject constructor(
             val baseRequest = TranslationRequest(
                 text = request.text,
                 contextLines = contextLines,
+                // Only names a line explicitly labels ("Niko: ...") in the
+                // context being sent or the line itself; never guessed.
+                characterNames = SpeakerNameExtractor.forRequest(contextLines, request.text),
                 // Feed the terminology layer: prompt-capable engines
                 // (Gemini) render the established gaming terms into
                 // the prompt instead of guessing them. Mode-aware:
@@ -245,11 +308,11 @@ class TranslationCoordinator @Inject constructor(
             // or runaway text). A second bad answer is rejected: never
             // cached, published or saved as a translation.
             val attempt = com.gamelingo.mobile.core.quality.BoundedRetry.run(
-                first = { translateOnce(baseRequest, settings.requestTimeoutSec, arabicMode, request.text) },
+                first = { translateOnce(baseRequest, settings.requestTimeoutSec, arabicMode, request.text, forceLocal) },
                 retry = {
                     translateOnce(
                         baseRequest.copy(contextLines = emptyList()),
-                        settings.requestTimeoutSec, arabicMode, request.text,
+                        settings.requestTimeoutSec, arabicMode, request.text, forceLocal,
                     )
                 },
                 isCorrupt = { com.gamelingo.mobile.core.quality.TranslationQualityGate.isCorrupt(it.second) },
@@ -318,7 +381,11 @@ class TranslationCoordinator @Inject constructor(
             if (settings.cacheEnabled) {
                 cache.put(
                     request.text,
-                    cacheContext,
+                    // A fallback answer is stored under the engine that
+                    // PRODUCED it, never under the planned primary: serving
+                    // a local fallback as the online answer would pin it
+                    // forever and never retry online after the cooldown.
+                    cacheContextForResult(cacheContext, finalResult.engineId),
                     CachedTranslation(
                         translatedText = finalResult.translatedText,
                         engineId = finalResult.engineId,
@@ -382,9 +449,11 @@ class TranslationCoordinator @Inject constructor(
      * - cached lines are answered from the cache first, in order;
      * - the answer must be exactly one non-blank translation per line, else none of it is used and
      *   every line goes through the normal one-line path;
-     * - each translation still passes the quality gate; a flagged one is redone on its own;
+     * - each translation still passes the quality gate; only actual corruption is redone on its own,
+     *   advisory findings and local corrections are accepted without another request;
      * - a line the provider's rate limit deferred is handed back (never dropped here);
-     * - any other failure is shown as a visible failure for on-screen lines and counted as lost.
+     * - in AUTO any other online failure falls back to the on-device engine per line instead of
+     *   losing the batch; in ONLINE it is a visible failure, counted as lost.
      * A late translation is saved to the history even when the line has left the screen.
      */
     private suspend fun processBatch(batch: List<QueuedRequest>): BatchResult {
@@ -424,24 +493,59 @@ class TranslationCoordinator @Inject constructor(
             }
         }
         if (pending.isEmpty()) return BatchResult(lastOutcome ?: ProcessorOutcome("skipped-stale", false))
+        lastKnownTimeoutMs = settings.requestTimeoutSec * MILLIS_PER_SECOND
 
         val retry = ArrayList<QueuedRequest>()
         val lost = ArrayList<QueuedRequest>()
         var firstError: Exception? = null
 
-        /** One line through the normal path; classifies its failure for the batch result. */
-        suspend fun single(item: Prepared) {
+        /**
+         * One line through the normal path; classifies its failure for the
+         * batch result. [forceLocal] is the AUTO batch fallback: the line is
+         * answered on-device and Gemini is NOT re-asked for it.
+         */
+        suspend fun single(item: Prepared, forceLocal: Boolean = false) {
             try {
-                lastOutcome = processRequest(item.queued, includeOffscreen = true)
+                lastOutcome = processRequest(item.queued, includeOffscreen = true, forceLocal = forceLocal)
             } catch (timeout: TimeoutCancellationException) {
                 lost.add(item.queued)
                 if (firstError == null) firstError = timeout
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (error is QuotaExceededException) retry.add(item.queued) else lost.add(item.queued)
+                if (error is QuotaExceededException && !forceLocal) retry.add(item.queued)
+                else lost.add(item.queued)
                 if (firstError == null || error is QuotaExceededException) firstError = error
             }
+        }
+
+        /** AUTO after an online batch failure: every line still gets a local answer. */
+        suspend fun fallbackLocal(error: Exception): BatchResult {
+            pending.forEach { single(it, forceLocal = true) }
+            // Every line answered locally: that is a local-fallback success,
+            // not a network error state. Only real losses report an error.
+            val reported = if (lost.isEmpty() && retry.isEmpty()) null else firstError ?: error
+            return BatchResult(lastOutcome, retry, lost.toList(), reported)
+        }
+
+        // Quota cooldown already active and these lines would go online:
+        // they wait for the provider (parked by the worker) instead of
+        // being answered locally or refused one by one. Cache hits above
+        // already passed; LOCAL/offline lines never reach this branch.
+        val gateWaitMs = OnlineRequestGate.shared.remainingMs()
+        if (gateWaitMs > 0L && !RetryAfter.isIndefinite(gateWaitMs) &&
+            hybridEngine.willUseOnline(settings, ignoreCooldown = true)
+        ) {
+            return BatchResult(
+                lastOutcome,
+                pending.map { it.queued },
+                emptyList(),
+                QuotaExceededException(
+                    "online requests paused after a rate limit",
+                    retryAfterMs = gateWaitMs,
+                    fromCooldown = true,
+                ),
+            )
         }
 
         if (pending.size == 1) {
@@ -453,6 +557,7 @@ class TranslationCoordinator @Inject constructor(
             TranslationRequest(
                 text = item.request.text,
                 contextLines = item.contextLines,
+                characterNames = SpeakerNameExtractor.forRequest(item.contextLines, item.request.text),
                 glossary = mergedGlossary(item.request.text, arabicMode, settings),
                 arabicMode = arabicMode,
                 understandingHints = understandingHolder.get().promptHints(item.request.text, arabicMode),
@@ -461,28 +566,42 @@ class TranslationCoordinator @Inject constructor(
         val answers: List<String?>? = try {
             withTimeout(settings.requestTimeoutSec * BATCH_TIMEOUT_FACTOR_MS) { hybridEngine.translateBatch(requests) }
         } catch (timeout: TimeoutCancellationException) {
+            // A hanging provider must not lose the whole batch in AUTO:
+            // cool the online engine down and answer on-device.
+            if (settings.aiMode == AiMode.AUTO) {
+                hybridEngine.noteOnlineTimeout()
+                return fallbackLocal(timeout)
+            }
             pending.forEach { failVisibly(it) }
             return BatchResult(lastOutcome, emptyList(), pending.map { it.queued }, timeout)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (misaligned: BatchMisalignedException) {
             null
-        } catch (refused: ProviderRefusedException) {
-            null
         } catch (error: Exception) {
-            // Quota: the lines wait for the provider's time and are sent again. Anything else: visible failure.
-            if (!(error is QuotaExceededException && error.localBudget)) pending.forEach { failVisibly(it) }
-            if (error is OnlineNotConfiguredException) {
-                TranslationSessionBus.onNotice(SessionNotice.ONLINE_NOT_CONFIGURED)
-            }
-            return if (error is QuotaExceededException) {
-                BatchResult(lastOutcome, pending.map { it.queued }, emptyList(), error)
-            } else {
-                BatchResult(lastOutcome, emptyList(), pending.map { it.queued }, error)
+            when {
+                // Quota is the one failure that waits: the lines park until
+                // the provider's time and go out together again.
+                error is QuotaExceededException ->
+                    return BatchResult(lastOutcome, pending.map { it.queued }, emptyList(), error)
+                // AUTO: network/timeout/5xx/refusal/truncation/400/auth all
+                // degrade to the on-device engine instead of losing every
+                // queued line. The hybrid engine already cooled the online
+                // path down where that is warranted, and the fallback is
+                // forced local, so Gemini is not re-asked immediately.
+                settings.aiMode == AiMode.AUTO -> return fallbackLocal(error)
+                else -> {
+                    pending.forEach { failVisibly(it) }
+                    if (error is OnlineNotConfiguredException) {
+                        TranslationSessionBus.onNotice(SessionNotice.ONLINE_NOT_CONFIGURED)
+                    }
+                    return BatchResult(lastOutcome, emptyList(), pending.map { it.queued }, error)
+                }
             }
         }
         if (answers == null) {
-            // No batch path (local mode, active cooldown) or a misaligned answer: one line at a time.
+            // No batch path (local mode, offline, active cooldown) or a
+            // misaligned answer: one line at a time through the normal path.
             pending.forEach { single(it) }
             return BatchResult(lastOutcome, retry, lost.toList(), firstError)
         }
@@ -495,19 +614,43 @@ class TranslationCoordinator @Inject constructor(
             }
             val inspection = com.gamelingo.mobile.core.quality.TranslationQualityGate
                 .inspect(item.request.text, translated, arabicMode)
-            if (inspection.issues.isNotEmpty() || inspection.corrected) {
-                // Anything the gate doubts is redone on its own, with the full single-line checks.
+            if (com.gamelingo.mobile.core.quality.TranslationQualityGate.isCorrupt(inspection)) {
+                // Actual corruption (loop, leaked instructions, empty,
+                // runaway/foreign text): redo this line on its own.
                 single(item)
                 continue
             }
-            val result = TranslationResult(translated, GeminiTranslationEngine.ENGINE_ID)
+            // Advisory findings (a lost number or negation, register leak)
+            // and the gate's own local correction do NOT cost another
+            // online request: accept the answer, corrected where the gate
+            // could fix it, with a known whole-line rendering swapped in
+            // locally exactly like the single-line path.
+            val knownRendering = if (inspection.issues.any { it in REPLACEABLE_ISSUES }) {
+                understandingHolder.get().exactLineRendering(item.request.text, arabicMode)
+            } else {
+                null
+            }
+            val result = when {
+                knownRendering != null -> TranslationResult(
+                    knownRendering, "${GeminiTranslationEngine.ENGINE_ID}+idiom",
+                )
+                inspection.corrected -> TranslationResult(
+                    inspection.text, "${GeminiTranslationEngine.ENGINE_ID}+qc",
+                )
+                else -> TranslationResult(translated, GeminiTranslationEngine.ENGINE_ID)
+            }
             if (settings.cacheEnabled) {
-                cache.put(item.request.text, item.cacheContext, CachedTranslation(result.translatedText, result.engineId))
+                cache.put(
+                    item.request.text,
+                    cacheContextForResult(item.cacheContext, result.engineId),
+                    CachedTranslation(result.translatedText, result.engineId),
+                )
             }
             if (isPublishableNow(item.generation, arabicMode)) {
                 publish(item.request.text, result, item.request.capturedAtMillis, item.request.subtitleId, item.generation)
                 contextMemory.add(item.request.text, item.request.capturedAtMillis, sourceOf(item.request.subtitleId), result.translatedText, item.request.subtitleId, arabicMode.name)
                 com.gamelingo.mobile.core.context.SuggestionPool.record(item.request.text)
+                publishEngineNotice(settings.aiMode, result.engineId)
             }
             lastOutcome = ProcessorOutcome(result.engineId, false)
         }
@@ -534,6 +677,43 @@ class TranslationCoordinator @Inject constructor(
         }
     }
 
+    /**
+     * True when this line would really call the online engine: not LOCAL,
+     * not AUTO answering on-device (local model, no key/consent, offline,
+     * cooling down) and not already in the cache. The worker waits for the
+     * provider only for such lines.
+     */
+    private suspend fun goesOnline(queued: QueuedRequest): Boolean {
+        val settings = settingsRepository.settings.first()
+        if (!hybridEngine.willUseOnline(settings)) return false
+        if (!settings.cacheEnabled) return true
+        val cleaned = com.gamelingo.mobile.core.text.OcrPreprocessor.clean(queued.text).text
+        val text = if (cleaned.isNotBlank()) cleaned else queued.text
+        val contextLines = contextMemory.select(
+            text, settings.contextLines, MAX_CONTEXT_CHARS, sourceOf(queued.subtitleId),
+        )
+        val context = cacheContextFor(
+            settings, settings.arabicTranslationMode,
+            hybridEngine.plannedEngineId(), contextLines,
+        )
+        return cache.get(text, context) == null
+    }
+
+    /**
+     * The context a result may be cached under: its own engine's. When the
+     * answering engine differs from the planned one (an AUTO fallback), the
+     * entry lives under the fallback engine, so the next request under the
+     * primary plan misses and retries online once the cooldown is over.
+     */
+    private fun cacheContextForResult(context: CacheContext, engineId: String): CacheContext {
+        val base = baseEngineId(engineId)
+        if (base == context.plannedEngineId) return context
+        return context.copy(
+            plannedEngineId = base,
+            modelVersion = installedVersionFor(base),
+        )
+    }
+
     private fun cacheContextFor(
         settings: com.gamelingo.mobile.data.settings.AppSettings,
         arabicMode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,
@@ -544,6 +724,7 @@ class TranslationCoordinator @Inject constructor(
         plannedEngineId = plannedEngine,
         arabicMode = arabicMode,
         promptVersion = ArabicStylePrompt.promptVersionFor(arabicMode),
+        promptModulesVersion = PromptComposer.MODULES_VERSION,
         contextSignature = CacheContext.signatureOf(contextLines),
         modelVersion = installedVersionFor(plannedEngine),
         dictionaryVersion = dictionaryHolder.get().version,
@@ -559,8 +740,12 @@ class TranslationCoordinator @Inject constructor(
         timeoutSec: Int,
         mode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,
         sourceText: String,
+        forceLocal: Boolean = false,
     ): Pair<TranslationResult, com.gamelingo.mobile.core.quality.TranslationQualityGate.Inspection> {
-        val result = withTimeout(timeoutSec * MILLIS_PER_SECOND) { hybridEngine.translate(request) }
+        val result = withTimeout(timeoutSec * MILLIS_PER_SECOND) {
+            if (forceLocal) hybridEngine.translateLocalOnly(request)
+            else hybridEngine.translate(request)
+        }
         val inspection = com.gamelingo.mobile.core.quality.TranslationQualityGate
             .inspect(sourceText, result.translatedText, mode)
         return result to inspection

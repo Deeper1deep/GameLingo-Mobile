@@ -9,6 +9,13 @@ package com.gamelingo.mobile.core.text
  * and exact matching would keep resetting the counter, delaying or dropping
  * lines that were actually stable on screen.
  *
+ * Two similar readings are not always the same settled line, though: a
+ * typewriter line still growing (each reading a longer prefix of the next),
+ * or a correction that changes the numbers or the negation ("Level 5" ->
+ * "Level 6"), must be seen once more in its new form before it counts as
+ * stable. That one extra capture is what keeps a half-revealed line and a
+ * flickering digit from being translated as if they were final.
+ *
  * Deliberately tiny and allocation-free-ish: it runs on every capture frame.
  */
 class TextStabilityTracker(
@@ -39,17 +46,28 @@ class TextStabilityTracker(
             return false
         }
         val previous = lastKey
-        if (previous != null &&
+        val similar = previous != null &&
             TextSimilarity.similarity(key, previous) >= similarityThreshold
-        ) {
+        // A similar reading that grew/shrank as a prefix (typewriter still
+        // revealing, or OCR dropping the tail) or that changed the numbers
+        // or negation is a NEW form of the line: it restarts the streak and
+        // must be confirmed by one more reading, however long it is.
+        // Prefix growth is checked independently of similarity: a line that
+        // grew by more than the similarity threshold allows is exactly the
+        // typewriter case, and gating it on `similar` let it pass as stable.
+        val prefixChange = previous?.let { MeaningfulTextChange.prefixLengthChange(it, key) } == true
+        val changedForm = prefixChange ||
+            (similar && previous != null &&
+                MeaningfulTextChange.numbersOrNegationChanged(previous, key))
+        if (similar && !changedForm) {
             consecutive += 1
-            // Track the freshest reading so drift never builds up.
-            lastKey = key
         } else {
-            lastKey = key
             consecutive = 1
         }
-        val needed = if (key.length >= confidentLength || credibleSingleRead(key, confidence)) 1 else requiredReadings
+        // Track the freshest reading so drift never builds up.
+        lastKey = key
+        var needed = if (key.length >= confidentLength || credibleSingleRead(key, confidence)) 1 else requiredReadings
+        if (changedForm && requiredReadings > 1) needed = maxOf(needed, 2)
         return consecutive >= needed
     }
 

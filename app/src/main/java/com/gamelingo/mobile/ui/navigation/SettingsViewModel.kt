@@ -14,6 +14,9 @@ import com.gamelingo.mobile.translate.local.LocalEngineChain
 import com.gamelingo.mobile.translate.local.LocalModelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Outcome of the settings-screen local translation test. */
 data class LocalTestResult(
@@ -121,26 +125,80 @@ class SettingsViewModel @Inject constructor(
     /** Per-model download/install state for the local AI cards. */
     val localAiStates: StateFlow<Map<String, LocalAiModelState>> = localModelManager.states
 
-    /** Models known to the bundled manifest, in display order. */
-    fun localModelSpecs(): List<LocalModelManager.ModelSpec> = localModelManager.specs()
+    private val _localModelSpecs = MutableStateFlow<List<LocalModelManager.ModelSpec>>(emptyList())
+
+    /** Models known to the bundled manifest, in display order; loaded off the main thread. */
+    val localModelSpecs: StateFlow<List<LocalModelManager.ModelSpec>> = _localModelSpecs.asStateFlow()
+
+    private val _localAiVerifying = MutableStateFlow(false)
+
+    /**
+     * True while model states are being re-read from disk (which can hash a
+     * pre-marker install) or a model is being deleted, so the settings UI can
+     * show a visible "verifying" state instead of looking frozen/idle.
+     */
+    val localAiVerifying: StateFlow<Boolean> = _localAiVerifying.asStateFlow()
+
+    private var refreshJob: Job? = null
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            _localModelSpecs.value = runCatching { localModelManager.specs() }.getOrDefault(emptyList())
+        }
+    }
 
     /** Version of the active Egyptian dictionary. */
     fun dictionaryVersion(): Int = dictionaryHolder.get().version
 
     /** Off the main thread: a pre-marker install is hashed once on first read. */
-    fun refreshLocalAiStates() = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-        localModelManager.refreshStates()
+    fun refreshLocalAiStates() {
+        if (refreshJob?.isActive == true) return
+        _localAiVerifying.value = true
+        refreshJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (_localModelSpecs.value.isEmpty()) {
+                    _localModelSpecs.value = localModelManager.specs()
+                }
+                localModelManager.refreshStates()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // States stay as they were; the verifying indicator clears in
+                // finally and a later refresh can retry.
+            } finally {
+                _localAiVerifying.value = false
+            }
+        }
     }
 
     /** Starts a consented model download; Wi-Fi preference comes from settings. */
-    fun downloadLocalModel(modelId: String) = viewModelScope.launch {
-        val wifiOnly = repository.settings.stateIn(viewModelScope).value.localAiWifiOnly
-        runCatching { localModelManager.download(modelId, preferWifi = wifiOnly) }
-        // Failures surface through localAiStates (Failed with the reason).
+    fun downloadLocalModel(modelId: String) = viewModelScope.launch(Dispatchers.IO) {
+        // The manager hashes and cleans up large files on the caller's
+        // thread after the download, so the whole call stays on IO. Reading
+        // the already-collected settings StateFlow avoids leaking a new
+        // stateIn collector into viewModelScope on every tap.
+        val wifiOnly = settings.value.localAiWifiOnly
+        try {
+            localModelManager.download(modelId, preferWifi = wifiOnly)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Failures surface through localAiStates (Failed with the reason).
+        }
     }
 
-    fun deleteLocalModel(modelId: String) = viewModelScope.launch {
-        localModelManager.deleteModel(modelId)
+    fun deleteLocalModel(modelId: String) = viewModelScope.launch(Dispatchers.IO) {
+        _localAiVerifying.value = true
+        try {
+            localModelManager.deleteModel(modelId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Re-read the real on-disk state below instead of assuming.
+            runCatching { localModelManager.refreshStates() }
+        } finally {
+            _localAiVerifying.value = false
+        }
     }
 
     private val _localTestResult = MutableStateFlow<LocalTestResult?>(null)
@@ -163,9 +221,12 @@ class SettingsViewModel @Inject constructor(
         try {
             val start = System.currentTimeMillis()
             val result = try {
-                localEngineChain.translate(
-                    TranslationRequest(text = "The heist went sideways, grab the money and run."),
-                )
+                // May load/hash model files: never on the main thread.
+                withContext(Dispatchers.IO) {
+                    localEngineChain.translate(
+                        TranslationRequest(text = "The heist went sideways, grab the money and run."),
+                    )
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {

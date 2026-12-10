@@ -30,16 +30,24 @@ class WindowAlignService : Service() {
     private var outline: FrameLayout? = null
     private var params: WindowManager.LayoutParams? = null
 
+    /**
+     * Set synchronously in onStartCommand before any window is added, so a
+     * second start can never stack a second outline/controls pair.
+     * Cleared on destroy/failure.
+     */
+    @Volatile private var showing = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val size = AppWindowCalibrationStore.contentSize
-        if (outline != null) return START_NOT_STICKY
+        if (showing) return START_NOT_STICKY
         if (!Settings.canDrawOverlays(this) || size == null) {
             Toast.makeText(this, R.string.align_need_session, Toast.LENGTH_LONG).show()
             stopSelf()
             return START_NOT_STICKY
         }
+        showing = true
         show(size.first, size.second)
         return START_NOT_STICKY
     }
@@ -58,6 +66,7 @@ class WindowAlignService : Service() {
                 "app-window: align refused, content=${contentW}x$contentH display=${dw}x$dh",
             )
             Toast.makeText(this, R.string.align_unsupported, Toast.LENGTH_LONG).show()
+            showing = false
             stopSelf()
             return
         }
@@ -91,10 +100,18 @@ class WindowAlignService : Service() {
         ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = (48 * resources.displayMetrics.density).toInt() }
         try {
             manager.addView(frame, lp)
+            // Reference each view the moment it is added: if adding the
+            // controls then fails, the outline is still reachable for
+            // cleanup instead of leaking on screen.
+            outline = frame
             manager.addView(bar, barLp)
-        } catch (e: Exception) { stopSelf(); return }
-        outline = frame
-        controls = bar
+            controls = bar
+        } catch (e: Exception) {
+            removeWindows()
+            showing = false
+            stopSelf()
+            return
+        }
     }
 
     private fun confirm(contentW: Int, contentH: Int, dw: Int, dh: Int) {
@@ -111,11 +128,19 @@ class WindowAlignService : Service() {
         stopSelf()
     }
 
-    override fun onDestroy() {
-        runCatching { outline?.let { wm?.removeView(it) } }
-        runCatching { controls?.let { wm?.removeView(it) } }
+    /** Removes whichever windows were added; safe to call more than once. */
+    private fun removeWindows() {
+        val frame = outline
         outline = null
+        if (frame != null) runCatching { wm?.removeView(frame) }
+        val bar = controls
         controls = null
+        if (bar != null) runCatching { wm?.removeView(bar) }
+    }
+
+    override fun onDestroy() {
+        showing = false
+        removeWindows()
         super.onDestroy()
     }
 

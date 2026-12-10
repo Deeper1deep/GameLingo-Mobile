@@ -3,6 +3,7 @@ package com.gamelingo.mobile.translate
 import androidx.test.core.app.ApplicationProvider
 import com.gamelingo.mobile.core.session.RequestState
 import com.gamelingo.mobile.core.session.TranslationSessionBus
+import com.gamelingo.mobile.data.local.HistoryWriteResult
 import com.gamelingo.mobile.data.local.TranslationHistoryDao
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.AppSettings
@@ -60,7 +61,7 @@ class TranslationCoordinatorRateLimitTest {
             }
             kotlinx.coroutines.delay(latencyFor(prompt))
             holdUntil?.let { (matches, latch) -> if (matches(prompt)) latch.await() }
-            if (Regex("Translate these (\\d+) lines").containsMatchIn(prompt)) {
+            if (Regex("Translate these (\\d+) consecutive lines").containsMatchIn(prompt)) {
                 // Batch request: answer one string per numbered line, echoing the line so the test can check alignment.
                 val numbered = prompt.lines().mapNotNull { Regex("^(\\d+)\\. (.*)$").find(it)?.groupValues?.get(2) }
                 val array = numbered.mapIndexed { i, line ->
@@ -105,6 +106,12 @@ class TranslationCoordinatorRateLimitTest {
 
     @After fun stop() {
         coordinator?.shutdownForTest()
+        // The shared collector count must be back to zero, or the next
+        // test's subscription wait can pass on this test's collector.
+        assertTrue(
+            "OCR line collector leaked past shutdown",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value == 0 },
+        )
         TranslationSessionBus.onSessionStopped()
         OnlineRequestGate.shared.resetForTest()
     }
@@ -129,8 +136,14 @@ class TranslationCoordinatorRateLimitTest {
         val dao = Proxy.newProxyInstance(
             TranslationHistoryDao::class.java.classLoader, arrayOf(TranslationHistoryDao::class.java),
         ) { _, method, _ ->
-            if (method.name == "insert") historyInserts.incrementAndGet()
-            if (method.returnType == java.lang.Long.TYPE) 0L else null
+            when (method.name) {
+                "insert" -> { historyInserts.incrementAndGet(); 0L }
+                "insertAndPrune", "insertUnlessRecentDuplicate" -> {
+                    historyInserts.incrementAndGet(); HistoryWriteResult(1L, 0)
+                }
+                "updateAndPrune", "prune", "deleteOlderThan", "deleteBeyondLimit" -> 0
+                else -> if (method.returnType == java.lang.Long.TYPE) 0L else null
+            }
         } as TranslationHistoryDao
         val coordinator = TranslationCoordinator(
             hybridEngine = hybrid,
@@ -146,7 +159,10 @@ class TranslationCoordinatorRateLimitTest {
         TranslationSessionBus.onSessionStarted()
         coordinator.start()
         this.coordinator = coordinator
-        Thread.sleep(800)
+        assertTrue(
+            "coordinator never subscribed to OCR lines",
+            waitUntil { TranslationSessionBus.ocrLineCollectors.value > 0 },
+        )
         return coordinator
     }
 

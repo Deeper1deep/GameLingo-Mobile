@@ -195,4 +195,91 @@ class SubtitleBlockScorerTest {
         val unknown = subtitle("#\$%^& *~ #@!")
         assertTrue(SubtitleBlockScorer.isReadable(unknown))
     }
+
+    @Test
+    fun `a sentence-like line in a corner is accepted on its first frame`() {
+        val cornerDialogue = RecognizedBlock(
+            "We need to leave this place now",
+            PixelRect(40, 990, 560, 1045),
+        )
+        val best = SubtitleBlockScorer.selectBest(
+            listOf(cornerDialogue), frameWidth, frameHeight, BlockDynamicsTracker(),
+        )
+        assertEquals(cornerDialogue, best)
+    }
+
+    @Test
+    fun `stillness does not drop a previously accepted line below threshold`() {
+        val dynamics = BlockDynamicsTracker()
+        val cornerDialogue = RecognizedBlock(
+            "We need to leave this place now",
+            PixelRect(40, 990, 560, 1045),
+        )
+        assertEquals(
+            cornerDialogue,
+            SubtitleBlockScorer.selectBest(listOf(cornerDialogue), frameWidth, frameHeight, dynamics),
+        )
+        // The same line sits still far beyond the static threshold: its raw
+        // score falls below MIN_SCORE, but it was already accepted.
+        repeat(15) { dynamics.offer(listOf(cornerDialogue)) }
+        assertTrue(
+            SubtitleBlockScorer.score(cornerDialogue, frameWidth, frameHeight, dynamics) <
+                SubtitleBlockScorer.MIN_SCORE,
+        )
+        assertEquals(
+            cornerDialogue,
+            SubtitleBlockScorer.selectBest(listOf(cornerDialogue), frameWidth, frameHeight, dynamics),
+        )
+    }
+
+    @Test
+    fun `a watermark gets no hysteresis`() {
+        val dynamics = BlockDynamicsTracker()
+        dynamics.rememberAccepted(watermark)
+        repeat(10) { dynamics.offer(listOf(watermark)) }
+        assertNull(
+            SubtitleBlockScorer.selectBest(listOf(watermark), frameWidth, frameHeight, dynamics),
+        )
+    }
+
+    @Test
+    fun `reading order groups lines top to bottom and blocks left to right`() {
+        val lower = RecognizedBlock("general", PixelRect(100, 170, 300, 220))
+        val right = RecognizedBlock("there", PixelRect(320, 105, 520, 155))
+        val left = RecognizedBlock("Hello", PixelRect(100, 100, 300, 150))
+        assertEquals(
+            "Hello there general",
+            OcrReadingOrder.joinText(listOf(lower, right, left)),
+        )
+    }
+
+    @Test
+    fun `an aligned block more than a line gap above is not merged`() {
+        val hud = RecognizedBlock("MISSION OBJECTIVE UPDATED", PixelRect(880, 865, 1520, 920))
+        val merged = SubtitleBlockScorer.selectSubtitle(
+            listOf(hud, subtitle("Joel: It is nice but I-")),
+            frameWidth, frameHeight, BlockDynamicsTracker(),
+        )
+        assertEquals("Joel: It is nice but I-", merged)
+    }
+
+    @Test
+    fun `same row fragments that nearly touch merge in reading order`() {
+        val left = RecognizedBlock("We need", PixelRect(880, 990, 1100, 1045))
+        val right = RecognizedBlock("to go now", PixelRect(1120, 990, 1520, 1045))
+        val merged = SubtitleBlockScorer.selectSubtitle(
+            listOf(right, left), frameWidth, frameHeight, BlockDynamicsTracker(),
+        )
+        assertEquals("We need to go now", merged)
+    }
+
+    @Test
+    fun `a far same row block is not merged into the subtitle`() {
+        val side = RecognizedBlock("SCORE 12500 POINTS", PixelRect(1700, 990, 2300, 1045))
+        val merged = SubtitleBlockScorer.selectSubtitle(
+            listOf(side, subtitle("Joel: It is nice but I-")),
+            frameWidth, frameHeight, BlockDynamicsTracker(),
+        )
+        assertEquals("Joel: It is nice but I-", merged)
+    }
 }

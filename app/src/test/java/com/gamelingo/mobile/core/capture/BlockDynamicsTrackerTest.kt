@@ -55,4 +55,30 @@ class BlockDynamicsTrackerTest {
         tracker.reset()
         assertEquals(BlockDynamicsTracker.NEUTRAL, tracker.dynamicScore(watermark), 0.0001f)
     }
+
+    @Test
+    fun `one letter flicker still counts as the same static block`() {
+        val tracker = BlockDynamicsTracker()
+        var last = -1f
+        repeat(BlockDynamicsTracker.STATIC_FRAMES + 2) { i ->
+            val text = if (i % 2 == 0) "GAMEPLAY ONLY" else "GAMEPLAY 0NLY"
+            val b = block(text, 1740, 980, 1900, 1030)
+            last = tracker.dynamicScore(b)
+            tracker.offer(listOf(b))
+        }
+        assertEquals(BlockDynamicsTracker.STATIC, last, 0.0001f)
+    }
+
+    @Test
+    fun `accepted blocks are remembered by spot and similar text`() {
+        val tracker = BlockDynamicsTracker()
+        val line = block("We need to leave now", 660, 990, 1260, 1040)
+        assertEquals(false, tracker.wasAccepted(line))
+        tracker.rememberAccepted(line)
+        assertEquals(true, tracker.wasAccepted(line))
+        assertEquals(true, tracker.wasAccepted(block("We need to leave now!", 660, 990, 1260, 1040)))
+        assertEquals(false, tracker.wasAccepted(block("Something else entirely", 660, 990, 1260, 1040)))
+        tracker.reset()
+        assertEquals(false, tracker.wasAccepted(line))
+    }
 }

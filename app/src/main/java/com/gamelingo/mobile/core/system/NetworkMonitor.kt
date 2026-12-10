@@ -36,6 +36,10 @@ class NetworkMonitor @Inject constructor(
             return@callbackFlow
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                trySend(isOnlineNow())
+            }
+
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
@@ -44,6 +48,12 @@ class NetworkMonitor @Inject constructor(
             }
 
             override fun onLost(network: Network) {
+                // The lost network may already have been replaced as the
+                // default; report the current default, not a stale false.
+                trySend(isOnlineNow())
+            }
+
+            override fun onUnavailable() {
                 trySend(false)
             }
         }
@@ -53,5 +63,21 @@ class NetworkMonitor @Inject constructor(
     }.distinctUntilChanged()
 
     private fun hasInternet(capabilities: NetworkCapabilities): Boolean =
-        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        isValidatedInternet(
+            hasInternetCapability = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            hasValidatedCapability = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        )
+
+    companion object {
+        /**
+         * INTERNET alone only says the network claims to offer internet
+         * (a captive portal or a dead uplink still claims it). VALIDATED is
+         * the system's own probe succeeding, so require both before the UI
+         * promises the online engine can work.
+         */
+        internal fun isValidatedInternet(
+            hasInternetCapability: Boolean,
+            hasValidatedCapability: Boolean,
+        ): Boolean = hasInternetCapability && hasValidatedCapability
+    }
 }

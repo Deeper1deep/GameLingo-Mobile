@@ -2,6 +2,7 @@ package com.gamelingo.mobile.ui.navigation
 
 import androidx.lifecycle.ViewModel
 import com.gamelingo.mobile.core.session.OcrLine
+import com.gamelingo.mobile.core.session.EngineWarmupState
 import com.gamelingo.mobile.core.session.SessionError
 import com.gamelingo.mobile.core.session.SessionNotice
 import com.gamelingo.mobile.core.session.SessionState
@@ -23,6 +24,7 @@ class SessionViewModel @Inject constructor() : ViewModel() {
     val startedAtMillis: StateFlow<Long?> = TranslationSessionBus.startedAtMillis
     val translatedCount: StateFlow<Int> = TranslationSessionBus.translatedCount
     val sessionError: StateFlow<SessionError?> = TranslationSessionBus.error
+    val engineWarmup: StateFlow<EngineWarmupState> = TranslationSessionBus.engineWarmup
 
     /** Clears the remembered failure reason once the user has seen it. */
     fun dismissError() = TranslationSessionBus.dismissError()

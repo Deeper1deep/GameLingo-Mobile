@@ -28,21 +28,25 @@ object BatchFormat {
     /** Most source characters sent in one request. */
     const val MAX_CHARS = 1_200
 
-    /** Output budget per line, plus a fixed allowance for the array syntax. */
-    fun maxOutputTokens(lineCount: Int): Int = (256 + 160 * (lineCount - 1)).coerceAtMost(2_048)
+    /**
+     * Output budget proportional to the source: a fixed per-line allowance
+     * truncated long lines and wasted budget on short ones. Roughly two
+     * tokens per source character (Arabic renders denser than English)
+     * plus per-entry JSON overhead, bounded so one batch cannot run away.
+     */
+    fun maxOutputTokens(lineCount: Int, totalSourceChars: Int = 0): Int =
+        (128 + lineCount * 48 + totalSourceChars * 2).coerceIn(256, 2_048)
 
     /**
-     * Added to the normal system prompt. The base prompt says "output only the
-     * translation of the current line"; for a batch the output is a JSON array
-     * that holds one translation per numbered line.
+     * The batch output contract. The full batch system prompt is composed by
+     * [PromptComposer.batchSystemPrompt], which replaces the single-line
+     * output rule instead of contradicting it; this alias stays for callers
+     * that only need the contract text.
      */
-    const val SYSTEM_SUFFIX: String =
-        "\nBATCH MODE for this request: the user message holds several numbered subtitle lines. " +
-            "Translate EACH line on its own, with every rule above applied to every line. " +
-            "Output ONLY a JSON array with one object per numbered line: " +
-            "{\"n\": the line number, \"src\": the first 3 words of that source line copied exactly, " +
-            "\"t\": the translation of that line only}. Use every number exactly once. " +
-            "Never merge, split, skip or repeat lines. Do not add numbers or comments inside \"t\"."
+    const val SYSTEM_SUFFIX: String = PromptComposer.BATCH_OUTPUT_MODULE
+
+    /** One physical line: embedded newlines in untrusted text must not fake structure. */
+    private fun flat(text: String): String = text.replace(Regex("\\s*\\n\\s*"), " ").trim()
 
     fun userPrompt(
         lines: List<String>,
@@ -50,27 +54,54 @@ object BatchFormat {
         glossary: Map<String, String>,
         /** Meaning hints per line, keyed by the 1-based line number; empty hints are skipped. */
         hints: Map<Int, String> = emptyMap(),
+        /**
+         * Brief dialogue context per line, same order as [lines]. Lines in one
+         * batch were captured back to back, so their contexts overlap; the
+         * union (oldest first, capped) is sent once instead of repeating a
+         * near-identical block per line.
+         */
+        lineContexts: List<List<String>> = emptyList(),
+        /** Speaker/character names seen in these lines; kept consistent across the batch. */
+        characterNames: List<String> = emptyList(),
     ): String {
         val builder = StringBuilder()
-        if (contextLines.isNotEmpty()) {
-            builder.append("Dialogue context (do not translate):\n")
-            contextLines.forEach { builder.append("- ").append(it).append('\n') }
+        val context = (contextLines + lineContexts.flatten())
+            .map { flat(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .takeLast(MAX_CONTEXT_LINES)
+        if (context.isNotEmpty()) {
+            builder.append("Earlier dialogue context, oldest first (do not translate):\n")
+            context.forEach { builder.append("- ").append(it).append('\n') }
+            builder.append('\n')
+        }
+        val names = characterNames.map { flat(it) }.filter { it.isNotEmpty() }.distinct().take(12)
+        if (names.isNotEmpty()) {
+            builder.append("Character names (keep each name consistent; do not translate names):\n")
+            names.forEach { builder.append("- ").append(it).append('\n') }
             builder.append('\n')
         }
         if (glossary.isNotEmpty()) {
             builder.append("Glossary (use these renderings):\n")
-            glossary.forEach { (en, ar) -> builder.append("- ").append(en).append(" = ").append(ar).append('\n') }
+            glossary.forEach { (en, ar) ->
+                builder.append("- ").append(flat(en)).append(" = ").append(flat(ar)).append('\n')
+            }
             builder.append('\n')
         }
-        builder.append("Translate these ").append(lines.size).append(" lines, in order:\n")
+        builder.append("Translate these ").append(lines.size)
+            .append(" consecutive lines, in dialogue order:\n")
         lines.forEachIndexed { index, line ->
-            builder.append(index + 1).append(". ").append(line.replace('\n', ' ')).append('\n')
+            builder.append(index + 1).append(". ").append(flat(line)).append('\n')
         }
         hints.filterValues { it.isNotBlank() }.forEach { (number, hint) ->
-            builder.append("\nMeaning hints for line ").append(number).append(":\n").append(hint.trim())
+            builder.append("\nMeaning hints for line ").append(number).append(": ")
+                .append(flat(hint))
         }
         return builder.toString().trimEnd()
     }
+
+    /** Context lines sent with one batch, however many the per-line contexts held. */
+    const val MAX_CONTEXT_LINES = 8
 
     /** Words of the source line the model must copy back, so every answer can be matched to its line. */
     const val ECHO_WORDS = 3

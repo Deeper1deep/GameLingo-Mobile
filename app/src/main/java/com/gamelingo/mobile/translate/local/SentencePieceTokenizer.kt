@@ -31,10 +31,16 @@ class SentencePieceTokenizer private constructor(
     private val padModelId: Int,
 ) {
 
+    /** The text encodes to more tokens than the model accepts; never silently cut. */
+    class InputTooLongException(val tokenCount: Int, val maxTokens: Int) :
+        Exception("local_input_too_long: $tokenCount tokens > $maxTokens")
+
     companion object {
         private const val METASPACE = '▁'
         private const val MAX_PIECE_CHARS = 32
-        private const val MAX_INPUT_TOKENS = 480
+
+        /** Hard encoder limit: inputs above this must be chunked, not truncated. */
+        const val MAX_INPUT_TOKENS = 480
         /** Score given to the fallback one-char unknown transition. */
         private const val UNK_SCORE = -20f
 
@@ -69,16 +75,26 @@ class SentencePieceTokenizer private constructor(
         }
     }
 
-    /** Encodes [text] into model input ids, EOS-terminated, matching MarianTokenizer. */
+    /**
+     * Encodes [text] into model input ids, EOS-terminated, matching
+     * MarianTokenizer. Throws [InputTooLongException] above
+     * [MAX_INPUT_TOKENS] instead of silently dropping the tail of the line:
+     * callers chunk long text on sentence boundaries (see [LocalTextChunker])
+     * or fall back to another engine.
+     */
     fun encode(text: String): IntArray {
-        val normalized = normalize(text)
-        val tokens = viterbi(normalized)
-        val count = minOf(tokens.size, MAX_INPUT_TOKENS)
-        val out = IntArray(count + 1)
-        for (i in 0 until count) out[i] = tokens[i]
-        out[count] = eosModelId
+        val tokens = viterbi(normalize(text))
+        if (tokens.size > MAX_INPUT_TOKENS) {
+            throw InputTooLongException(tokens.size, MAX_INPUT_TOKENS)
+        }
+        val out = IntArray(tokens.size + 1)
+        for (i in tokens.indices) out[i] = tokens[i]
+        out[tokens.size] = eosModelId
         return out
     }
+
+    /** Token count [encode] would produce (without EOS); used to size chunks. */
+    fun tokenCount(text: String): Int = viterbi(normalize(text)).size
 
     /** Decodes model output ids back to Arabic text. Stops at EOS/PAD. */
     fun decode(ids: IntArray): String {
@@ -154,6 +170,127 @@ class SentencePieceTokenizer private constructor(
             }
         }
         out.reverse()
+        return out
+    }
+}
+
+/**
+ * Pure sentence-boundary chunking for local engines with hard token budgets.
+ * Long input is split BEFORE it can hit an input/output limit, so no part of
+ * a line is ever silently cut: sentences are packed greedily up to [limit]
+ * (measured by [measure], e.g. tokenizer tokens or chars), an over-long
+ * sentence falls back to clause punctuation, then words, and only a single
+ * over-long word is hard-split. Chunk order and wording are preserved
+ * (whitespace between chunks is normalized to one space on rejoin).
+ */
+object LocalTextChunker {
+
+    private val SENTENCE_END = charArrayOf('.', '!', '?', '…', '؟', '\n')
+    private val CLAUSE_END = charArrayOf(',', ';', ':', '،', '؛', '—', '–')
+
+    /** Splits [text] into sentences, keeping terminal punctuation attached. */
+    fun splitSentences(text: String): List<String> = splitKeeping(text, SENTENCE_END)
+
+    /**
+     * Chunks [text] so every chunk measures at most [limit] under [measure].
+     * Empty/blank input yields no chunks; input already within [limit] is
+     * returned as one chunk, unchanged apart from trimming.
+     */
+    fun chunk(text: String, limit: Int, measure: (String) -> Int = { it.length }): List<String> {
+        require(limit > 0) { "chunk limit must be positive" }
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        if (measure(trimmed) <= limit) return listOf(trimmed)
+        val pieces = ArrayList<String>()
+        for (sentence in splitSentences(trimmed)) {
+            if (measure(sentence) <= limit) {
+                pieces.add(sentence)
+            } else {
+                pieces.addAll(splitOversized(sentence, limit, measure))
+            }
+        }
+        // Greedy pack: neighbouring pieces share a chunk while they fit, so a
+        // long paragraph costs as few inferences as the budget allows.
+        val chunks = ArrayList<String>()
+        var current = StringBuilder()
+        for (piece in pieces) {
+            val candidate = if (current.isEmpty()) piece else "$current $piece"
+            if (current.isNotEmpty() && measure(candidate) > limit) {
+                chunks.add(current.toString())
+                current = StringBuilder(piece)
+            } else {
+                current = StringBuilder(candidate)
+            }
+        }
+        if (current.isNotEmpty()) chunks.add(current.toString())
+        return chunks
+    }
+
+    private fun splitOversized(text: String, limit: Int, measure: (String) -> Int): List<String> {
+        val out = ArrayList<String>()
+        for (clause in splitKeeping(text, CLAUSE_END)) {
+            if (measure(clause) <= limit) {
+                out.add(clause)
+                continue
+            }
+            var current = StringBuilder()
+            for (word in clause.split(Regex("\\s+")).filter { it.isNotEmpty() }) {
+                if (measure(word) > limit) {
+                    if (current.isNotEmpty()) {
+                        out.add(current.toString())
+                        current = StringBuilder()
+                    }
+                    out.addAll(hardSplit(word, limit, measure))
+                    continue
+                }
+                val candidate = if (current.isEmpty()) word else "$current $word"
+                if (current.isNotEmpty() && measure(candidate) > limit) {
+                    out.add(current.toString())
+                    current = StringBuilder(word)
+                } else {
+                    current = StringBuilder(candidate)
+                }
+            }
+            if (current.isNotEmpty()) out.add(current.toString())
+        }
+        return out
+    }
+
+    /** Last resort for one unbreakable token: split by measured size. */
+    private fun hardSplit(word: String, limit: Int, measure: (String) -> Int): List<String> {
+        val out = ArrayList<String>()
+        var start = 0
+        while (start < word.length) {
+            var end = start + 1
+            while (end < word.length && measure(word.substring(start, end + 1)) <= limit) end++
+            out.add(word.substring(start, end))
+            start = end
+        }
+        return out
+    }
+
+    /** Splits after each char in [enders] (plus closing quotes/brackets), trimmed. */
+    private fun splitKeeping(text: String, enders: CharArray): List<String> {
+        val out = ArrayList<String>()
+        var start = 0
+        var i = 0
+        while (i < text.length) {
+            if (text[i] in enders) {
+                var end = i + 1
+                while (end < text.length && text[end] in "\"')]}»") end++
+                // A '.' between digits (3.5) or inside an ellipsis run is not
+                // a boundary unless followed by space/end.
+                val boundary = end >= text.length || text[end].isWhitespace()
+                if (boundary) {
+                    text.substring(start, end).trim().takeIf { it.isNotEmpty() }?.let(out::add)
+                    start = end
+                    i = end
+                    continue
+                }
+            }
+            i++
+        }
+        text.substring(start).trim().takeIf { it.isNotEmpty() }?.let(out::add)
         return out
     }
 }
