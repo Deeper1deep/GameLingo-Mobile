@@ -40,10 +40,11 @@ object PipelineTiming {
      * session bus, so no clock skew: same device, same clock.
      */
     fun endToEnd(stage: String, capturedAtMillis: Long) {
-        if (!enabled) return
+        // The last-value record is always on (release diagnostics compare
+        // local vs online timing); only the log line is debug-only.
         val total = System.currentTimeMillis() - capturedAtMillis
-        lastEndToEndMs.set(total)
-        Log.d(TAG, "$stage total=${total}ms")
+        if (total >= 0) lastEndToEndMs.set(total)
+        if (enabled) Log.d(TAG, "$stage total=${total}ms")
     }
 
     /** Last recorded capture-to-display latency, or -1. Visible for diagnostics. */

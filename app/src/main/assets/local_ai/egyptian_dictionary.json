@@ -1,6 +1,6 @@
 {
-  "version": 5,
-  "notes": "v5: Egyptian gaming glossary + character names + idiom overrides (phase-3 local quality; pre-translation hints, Egyptian layer only); v4: health kit, civilians, military terms; v3: gaming world layers; v2: layered mode-aware glossaries.",
+  "version": 6,
+  "notes": "v6: device findings - stronger MSA->Egyptian function-word map, slang traps (bro/bullshit/the shit/fuck with), Lucia/Jason names; v5: Egyptian gaming glossary + character names + idiom overrides; v4: health kit, civilians, military terms; v3: gaming world layers; v2: layered mode-aware glossaries.",
   "line_overrides": [
     {
       "en": "holy shit!",
@@ -165,6 +165,14 @@
     {
       "en": "game over",
       "ar": "انتهت اللعبة"
+    },
+    {
+      "en": "this is bullshit",
+      "ar": "ده كلام فاضي"
+    },
+    {
+      "en": "this is bullshit!",
+      "ar": "ده كلام فاضي!"
     }
   ],
   "terms": [
@@ -432,7 +440,7 @@
     },
     {
       "en": "bro",
-      "ar": "عم",
+      "ar": "صاحبي",
       "tags": [
         "slang"
       ]
@@ -825,6 +833,198 @@
     {
       "msa": "اخرس",
       "egy": "اخرس"
+    },
+    {
+      "msa": "لا أعرف",
+      "egy": "معرفش"
+    },
+    {
+      "msa": "لا تعرف",
+      "egy": "متعرفش"
+    },
+    {
+      "msa": "أنت لا",
+      "egy": "إنت مش"
+    },
+    {
+      "msa": "أنا لا",
+      "egy": "أنا مش"
+    },
+    {
+      "msa": "سأذهب",
+      "egy": "هروح"
+    },
+    {
+      "msa": "سنذهب",
+      "egy": "هنروح"
+    },
+    {
+      "msa": "سيذهب",
+      "egy": "هيروح"
+    },
+    {
+      "msa": "أذهب",
+      "egy": "أروح"
+    },
+    {
+      "msa": "يذهب",
+      "egy": "يروح"
+    },
+    {
+      "msa": "نذهب",
+      "egy": "نروح"
+    },
+    {
+      "msa": "بمفردي",
+      "egy": "لوحدي"
+    },
+    {
+      "msa": "بمفرده",
+      "egy": "لوحده"
+    },
+    {
+      "msa": "بمفردها",
+      "egy": "لوحدها"
+    },
+    {
+      "msa": "فقط",
+      "egy": "بس"
+    },
+    {
+      "msa": "هذا هراء",
+      "egy": "ده كلام فاضي"
+    },
+    {
+      "msa": "هراء",
+      "egy": "كلام فاضي"
+    },
+    {
+      "msa": "هذا",
+      "egy": "ده"
+    },
+    {
+      "msa": "هذه",
+      "egy": "دي"
+    },
+    {
+      "msa": "ذلك",
+      "egy": "ده"
+    },
+    {
+      "msa": "تلك",
+      "egy": "دي"
+    },
+    {
+      "msa": "لماذا",
+      "egy": "ليه"
+    },
+    {
+      "msa": "كيف",
+      "egy": "ازاي"
+    },
+    {
+      "msa": "متى",
+      "egy": "امتى"
+    },
+    {
+      "msa": "أين",
+      "egy": "فين"
+    },
+    {
+      "msa": "جدًا",
+      "egy": "أوي"
+    },
+    {
+      "msa": "جدا",
+      "egy": "أوي"
+    },
+    {
+      "msa": "أيضًا",
+      "egy": "كمان"
+    },
+    {
+      "msa": "ايضا",
+      "egy": "كمان"
+    },
+    {
+      "msa": "يجب",
+      "egy": "لازم"
+    },
+    {
+      "msa": "يمكننا",
+      "egy": "نقدر"
+    },
+    {
+      "msa": "يمكنني",
+      "egy": "أقدر"
+    },
+    {
+      "msa": "أستطيع",
+      "egy": "أقدر"
+    },
+    {
+      "msa": "يستطيع",
+      "egy": "يقدر"
+    },
+    {
+      "msa": "الذي",
+      "egy": "اللي"
+    },
+    {
+      "msa": "التي",
+      "egy": "اللي"
+    },
+    {
+      "msa": "لدي",
+      "egy": "عندي"
+    },
+    {
+      "msa": "لديه",
+      "egy": "عنده"
+    },
+    {
+      "msa": "لديها",
+      "egy": "عندها"
+    },
+    {
+      "msa": "إخوانه",
+      "egy": "يا صاحبي"
+    },
+    {
+      "msa": "أخي",
+      "egy": "يا صاحبي"
+    },
+    {
+      "msa": "من فضلك",
+      "egy": "لو سمحت"
+    },
+    {
+      "msa": "شكرًا لك",
+      "egy": "شكرًا"
+    },
+    {
+      "msa": "واحد آخر",
+      "egy": "واحد تاني"
+    },
+    {
+      "msa": "آخر",
+      "egy": "تاني"
+    },
+    {
+      "msa": "أخرى",
+      "egy": "تانية"
+    },
+    {
+      "msa": "سوف",
+      "egy": "هـ"
+    },
+    {
+      "msa": "إنني",
+      "egy": "أنا"
+    },
+    {
+      "msa": "إنك",
+      "egy": "إنت"
     }
   ],
   "profanity_upgrades": [
@@ -1084,6 +1284,22 @@
     {
       "en": "sneak",
       "ar": "يتسلل"
+    },
+    {
+      "en": "bullshit",
+      "ar": "كلام فاضي"
+    },
+    {
+      "en": "the shit",
+      "ar": "تحفة"
+    },
+    {
+      "en": "fuck with",
+      "ar": "يتعامل مع"
+    },
+    {
+      "en": "bro",
+      "ar": "صاحبي"
     }
   ],
   "gaming_slang": [
@@ -1200,6 +1416,14 @@
     {
       "en": "Mafia",
       "ar": "المافيا"
+    },
+    {
+      "en": "Lucia",
+      "ar": "لوسيا"
+    },
+    {
+      "en": "Jason",
+      "ar": "جيسون"
     }
   ],
   "location_names": [],

@@ -197,7 +197,7 @@ class LocalEngineChain internal constructor(
         // next engine, never kill the process. Cancellation still propagates.
         if (gemmaUsable()) {
             try {
-                return translateGemmaEngine.translate(request)
+                return enforceTerminology(request, translateGemmaEngine.translate(request))
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -206,14 +206,36 @@ class LocalEngineChain internal constructor(
         }
         if (marianUsable()) {
             try {
-                return correctLiteralIdiom(request, marianEngine.translate(request))
+                return enforceTerminology(
+                    request,
+                    correctLiteralIdiom(request, marianEngine.translate(request)),
+                )
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
                 if (isDeterministic(failure)) poisonMarian()
             }
         }
-        return correctLiteralIdiom(request, polishMlKit(request, mlKitEngine.translate(request)))
+        return enforceTerminology(
+            request,
+            correctLiteralIdiom(request, polishMlKit(request, mlKitEngine.translate(request))),
+        )
+    }
+
+    /**
+     * Terminology is a promise on every local engine, not only the
+     * prompt-capable one: speaker labels and pinned terms are enforced
+     * post-hoc (see [LocalTerminologyEnforcer]).
+     */
+    private fun enforceTerminology(
+        request: TranslationRequest,
+        result: TranslationResult,
+    ): TranslationResult {
+        val enforced = runCatching {
+            LocalTerminologyEnforcer.enforce(request, result.translatedText)
+        }.getOrNull() ?: return result
+        if (enforced == result.translatedText) return result
+        return result.copy(translatedText = enforced)
     }
 
     /**

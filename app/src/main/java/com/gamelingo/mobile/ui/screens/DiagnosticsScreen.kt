@@ -225,6 +225,27 @@ fun DiagnosticsScreen(liveClock: Boolean = true) {
                     stringResource(R.string.diag_none)
                 },
             )
+            // Per-engine latency (local vs online on one screen), recorded
+            // in release builds too: engine id + timings only, never text.
+            val engineLatencies = com.gamelingo.mobile.core.diagnostics.PipelineTrace
+                .latencyByEngine()
+            if (engineLatencies.isEmpty()) {
+                HintText(stringResource(R.string.diag_engine_latency_none))
+            } else {
+                engineLatencies.forEach { engine ->
+                    HintText(
+                        stringResource(
+                            R.string.diag_engine_latency_fmt,
+                            engine.engineId,
+                            engine.lastEngineMs,
+                            engine.engineP50Ms,
+                            engine.engineP95Ms,
+                            engine.totalP50Ms,
+                            engine.events,
+                        ),
+                    )
+                }
+            }
             HintText(stringResource(R.string.diag_timing_hint))
         }
 
@@ -297,6 +318,7 @@ private fun lostReasonLabel(
     com.gamelingo.mobile.core.diagnostics.LostLineReason.OCR_REJECTED -> R.string.diag_reason_ocr_rejected
     com.gamelingo.mobile.core.diagnostics.LostLineReason.OCR_UNSTABLE -> R.string.diag_reason_ocr_unstable
     com.gamelingo.mobile.core.diagnostics.LostLineReason.DEDUPED -> R.string.diag_reason_deduped
+    com.gamelingo.mobile.core.diagnostics.LostLineReason.NON_DIALOGUE -> R.string.diag_reason_non_dialogue
     com.gamelingo.mobile.core.diagnostics.LostLineReason.QUEUE_EXPIRED -> R.string.diag_reason_queue_expired
     com.gamelingo.mobile.core.diagnostics.LostLineReason.QUEUE_OVERFLOW -> R.string.diag_reason_queue_overflow
     com.gamelingo.mobile.core.diagnostics.LostLineReason.RATE_LIMIT_PARKED -> R.string.diag_reason_rate_limit

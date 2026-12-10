@@ -521,7 +521,9 @@
     <string name="diag_geometry_export">مشاركة تقرير دوران الشاشة</string>
     <string name="diag_geometry_export_hint">ملف نصي فيه أبعاد الشاشة والالتقاط والمنطقة عند كل دوران، عشان نعرف المشكلة لو ظهرت</string>
     <string name="diag_geometry_share_title">تقرير دوران الشاشة</string>
-    <string name="diag_timing_hint">قياسات الأداء التفصيلية بتتسجل في نسخة التطوير بس</string>
+    <string name="diag_timing_hint">زمن كل محرك لوحده (محلي وأونلاين) عشان تقارن السرعة على نفس الشاشة. أرقام بس، من غير أي نص من اللعبة</string>
+    <string name="diag_engine_latency_fmt">%1$s: آخر سطر %2$dms · الوسيط %3$dms · p95 %4$dms · من الشاشة للترجمة %5$dms (%6$d سطر)</string>
+    <string name="diag_engine_latency_none">لسه مفيش ترجمات متسجلة في الجلسة دي</string>
     <string name="diag_ms_fmt">%1$d مللي ثانية</string>
     <string name="diag_ago_fmt">من %1$d ثانية</string>
     <string name="diag_none">لسه</string>
@@ -552,6 +554,7 @@
     <string name="diag_reason_ocr_rejected">النص اتقرأ بس اترفض كحوار (ممكن يكون في ركن الشاشة)</string>
     <string name="diag_reason_ocr_unstable">نص قصير ما اتكررش في لقطتين ورا بعض</string>
     <string name="diag_reason_deduped">نفس الجملة اللي اتبعتت قبل كده</string>
+    <string name="diag_reason_non_dialogue">نص مش حوار (أسماء كريديتس أو جزء مقطوع) اتفلتر قبل الترجمة</string>
     <string name="diag_reason_queue_expired">استنت في الطابور لحد ما قدمت</string>
     <string name="diag_reason_queue_overflow">الطابور كان مليان فاتشالت أقدم جملة</string>
     <string name="diag_reason_rate_limit">حد طلبات الخدمة أجّلها لحد ما المحاولات خلصت</string>
@@ -582,7 +585,7 @@
     <string name="game_profile_add_term">إضافة مصطلح للبروفايل</string>
     <string name="game_profile_summary_fmt">مصطلحات: %1$d · أسماء: %2$d</string>
     <string name="local_ai_gemma_hd">محرك الجودة العالية TranslateGemma (متقدم)</string>
-    <string name="local_ai_gemma_hd_hint">نموذج 2GB أقوى لكنه أثقل. بيشتغل بس لما تفعّله والجهاز مش سخن، وإلا بيفضل Marian الأساسي</string>
+    <string name="local_ai_gemma_hd_hint">نموذج 2GB أقوى لكنه أثقل. بيشتغل تلقائيًا بعد تنزيله طول ما الجهاز مش سخن، وإلا بيرجع Marian الأساسي. اقفله من هنا لو عايز Marian دايمًا</string>
     <string name="local_ai_auto_fallback">السماح بالرجوع لـ Gemini في الوضع التلقائي</string>
     <string name="local_ai_auto_fallback_hint">لو المحرك المحلي فشل في سطر، يجرب Gemini بشرط وجود مفتاح وموافقة السحابة</string>
     <string name="local_ai_license">الترخيص: %1$s</string>

@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "idioms": [
     {
       "en": "see you around",
@@ -454,6 +454,54 @@
       "meaning_en": "give me",
       "ar_msa": "أعطني",
       "ar_egy": "هات"
+    },
+    {
+      "en": "this place is the shit",
+      "meaning_en": "this place is excellent (positive slang)",
+      "ar_msa": "هذا المكان ممتاز",
+      "ar_egy": "المكان ده تحفة"
+    },
+    {
+      "en": "is the shit",
+      "meaning_en": "is excellent (positive slang, not literal)",
+      "ar_msa": "ممتاز",
+      "ar_egy": "تحفة"
+    },
+    {
+      "en": "the shit",
+      "meaning_en": "excellent (positive slang)",
+      "ar_msa": "الممتاز",
+      "ar_egy": "التحفة"
+    },
+    {
+      "en": "this is bullshit",
+      "meaning_en": "this is nonsense / unfair",
+      "ar_msa": "هذا هراء",
+      "ar_egy": "ده كلام فاضي"
+    },
+    {
+      "en": "bullshit",
+      "meaning_en": "nonsense, lies",
+      "ar_msa": "هراء",
+      "ar_egy": "كلام فاضي"
+    },
+    {
+      "en": "fuck with",
+      "meaning_en": "deal with / go to / mess with (context)",
+      "ar_msa": "يتعامل مع",
+      "ar_egy": "يتعامل مع"
+    },
+    {
+      "en": "bro",
+      "meaning_en": "friend (vocative, casual)",
+      "ar_msa": "يا صديقي",
+      "ar_egy": "يا صاحبي"
+    },
+    {
+      "en": "fuckin'",
+      "meaning_en": "intensifier swear, keep intensity",
+      "ar_msa": "اللعين",
+      "ar_egy": "المتناك"
     }
   ],
   "dialogue_expressions": [

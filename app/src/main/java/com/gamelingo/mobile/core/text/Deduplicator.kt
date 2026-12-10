@@ -64,6 +64,23 @@ class Deduplicator(
             pendingKey = null
             return false
         }
+        // Near-duplicate of ANY recently delivered line, not just the last:
+        // a static banner/credits frame interleaved with real dialogue
+        // produced 4-5 OCR variants seconds apart ("Sara Forbes" /
+        // "Sana Forbes" / "daniel smich"), each defeating last-line dedup
+        // because a different line had been delivered in between. A variant
+        // this close to a recent delivery, with no number/negation change
+        // and no clear typewriter growth, is the same on-screen text.
+        val nearDuplicate = deliveredHistory.any { (seen, at) ->
+            seen != previous && now - at < NEAR_DUPLICATE_WINDOW_MS &&
+                TextSimilarity.similarity(key, seen) >= NEAR_DUPLICATE_THRESHOLD &&
+                !MeaningfulTextChange.numbersOrNegationChanged(seen, key) &&
+                !MeaningfulTextChange.clearlyLonger(seen, key)
+        }
+        if (nearDuplicate) {
+            pendingKey = null
+            return false
+        }
         if (TextSimilarity.similarity(key, previous) < similarityThreshold) {
             return deliver(key, now)
         }
@@ -116,7 +133,17 @@ class Deduplicator(
     companion object {
         /** How long an identical repeat counts as a duplicate of the last line. */
         const val DEFAULT_EXPIRY_MS = 30_000L
-        private const val HISTORY_SIZE = 4
+
+        /** Window for fuzzy near-duplicate suppression across interleaved lines. */
+        const val NEAR_DUPLICATE_WINDOW_MS = 20_000L
+
+        /**
+         * Deliberately high: genuine fast dialogue lines differ far more
+         * than OCR variants of one banner. Number/negation changes and
+         * typewriter growth bypass it regardless of similarity.
+         */
+        const val NEAR_DUPLICATE_THRESHOLD = 0.85f
+        private const val HISTORY_SIZE = 12
     }
 }
 

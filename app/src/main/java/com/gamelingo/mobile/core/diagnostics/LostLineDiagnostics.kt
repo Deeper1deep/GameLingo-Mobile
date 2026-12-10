@@ -22,6 +22,9 @@ enum class LostLineReason(val lineLevel: Boolean) {
     /** Same text as the line already delivered; suppressed as a duplicate. */
     DEDUPED(false),
 
+    /** Credits/name-run/fragment reading filtered before translation. */
+    NON_DIALOGUE(false),
+
     /** Waited in the worker queue past the maximum queue age. */
     QUEUE_EXPIRED(true),
 

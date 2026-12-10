@@ -1013,6 +1013,9 @@ class TranslationCoordinator @Inject constructor(
         for (term in settings.userGlossaryTerms) {
             val key = term.en.trim()
             if (key.isEmpty()) continue
+            // A pinned common word ("And"/"You"/"This" from a stray
+            // suggestion) would corrupt every prompt; never a term.
+            if (com.gamelingo.mobile.translate.local.LocalTerminologyEnforcer.isCommonWord(key)) continue
             if (dictionary.containsEnPhrase(
                     normalized,
                     com.gamelingo.mobile.translate.local.EgyptianDictionary.normalizeEn(key),

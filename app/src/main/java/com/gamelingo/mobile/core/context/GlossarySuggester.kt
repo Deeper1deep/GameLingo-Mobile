@@ -16,6 +16,13 @@ object GlossarySuggester {
 
     private val COMMON = setOf(
         "I", "I'm", "I'll", "I've", "I'd", "OK", "Okay", "Yes", "No", "God", "Mr", "Mrs", "Ms", "Dr",
+        // Sentence starters / pronouns / determiners are never terminology,
+        // however often OCR capitalises them mid-line (device: And/You/This
+        // were suggested as terms).
+        "And", "You", "This", "That", "The", "He", "She", "We", "They", "It",
+        "But", "Or", "If", "When", "What", "Where", "Why", "How", "Who",
+        "My", "Your", "His", "Her", "Our", "Their", "Me", "Him", "Them",
+        "Just", "Now", "Then", "Here", "There", "Well", "Look", "Listen",
         "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
         "January", "February", "March", "April", "May", "June", "July", "August", "September",
         "October", "November", "December",
