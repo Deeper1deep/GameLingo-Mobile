@@ -152,8 +152,31 @@ class TranslateGemmaEngine @Inject constructor(
         return withContext(Dispatchers.Default) {
             withInference {
                 val parts = ArrayList<String>(chunks.size)
+                var repaired = false
                 for (chunk in chunks) {
-                    parts.add(generateChunk(localEngine, request.copy(text = chunk)))
+                    val chunkRequest = request.copy(text = chunk)
+                    val first = generateChunk(localEngine, chunkRequest, LocalSampling.DEFAULT)
+                    val check = LocalQualityCheck.check(chunkRequest, first)
+                    if (!check.retryWorthwhile) {
+                        parts.add(first)
+                    } else {
+                        // Exactly one repair retry: conservative sampling plus
+                        // the explicit correction. Whichever answer has fewer
+                        // severe issues wins; never a loop, never a third call.
+                        val retry = generateChunk(
+                            localEngine,
+                            chunkRequest,
+                            LocalSampling.CONSERVATIVE,
+                            repairHint = LocalQualityCheck.repairHint(check),
+                        )
+                        val retryCheck = LocalQualityCheck.check(chunkRequest, retry)
+                        if (retryCheck.severe.size <= check.severe.size) {
+                            parts.add(retry)
+                            repaired = true
+                        } else {
+                            parts.add(first)
+                        }
+                    }
                 }
                 val joined = parts.joinToString(" ")
                 val polished = if (request.arabicMode == com.gamelingo.mobile.data.settings.ArabicTranslationMode.EGYPTIAN_ARABIC) {
@@ -161,7 +184,9 @@ class TranslateGemmaEngine @Inject constructor(
                 } else {
                     joined
                 }
-                TranslationResult(translatedText = polished, engineId = ENGINE_ID)
+                // Honest tag: a repaired answer says so, like "+dict" does.
+                val tag = if (repaired) "$ENGINE_ID+qc" else ENGINE_ID
+                TranslationResult(translatedText = polished, engineId = tag)
             }
         }
     }
@@ -170,15 +195,21 @@ class TranslateGemmaEngine @Inject constructor(
     private suspend fun generateChunk(
         localEngine: Engine,
         request: TranslationRequest,
+        sampling: LocalSampling.Config,
+        repairHint: String = "",
     ): String {
         val conversation = localEngine.createConversation(
             ConversationConfig(
                 systemInstruction = Contents.of(systemInstructionFor(request.arabicMode)),
-                samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.2),
+                samplerConfig = SamplerConfig(
+                    topK = sampling.topK,
+                    topP = sampling.topP,
+                    temperature = sampling.temperature,
+                ),
             ),
         )
         try {
-            val prompt = buildPrompt(request)
+            val prompt = LocalPromptBuilder.build(request, repairHint = repairHint)
             val sb = conversation.sendMessageAsync(prompt)
                 .catch { e ->
                     if (e is CancellationException) throw e
@@ -267,33 +298,5 @@ class TranslateGemmaEngine @Inject constructor(
             mode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,
         ): String = com.gamelingo.mobile.translate.LocalPrompts.systemInstructionFor(mode)
 
-        private fun buildPrompt(request: TranslationRequest): String {
-            val sb = StringBuilder()
-            if (request.glossary.isNotEmpty()) {
-                sb.append("Glossary (use these exact renderings): ")
-                request.glossary.entries.take(24).joinTo(sb, "; ") { "${it.key} = ${it.value}" }
-                sb.append('\n')
-            }
-            if (request.characterNames.isNotEmpty()) {
-                sb.append("Characters: ")
-                request.characterNames.take(12).joinTo(sb, ", ")
-                sb.append('\n')
-            }
-            if (request.contextLines.isNotEmpty()) {
-                sb.append("Previous lines (context only, do not translate):\n")
-                request.contextLines.takeLast(3).forEach { sb.append("- ").append(it).append('\n') }
-            }
-            if (request.understandingHints.isNotEmpty()) {
-                sb.append(request.understandingHints).append('\n')
-            }
-            val target = when (request.arabicMode) {
-                com.gamelingo.mobile.data.settings.ArabicTranslationMode.EGYPTIAN_ARABIC ->
-                    "Egyptian Arabic"
-                com.gamelingo.mobile.data.settings.ArabicTranslationMode.MODERN_STANDARD_ARABIC ->
-                    "Modern Standard Arabic"
-            }
-            sb.append("Translate this line into ").append(target).append(":\n").append(request.text)
-            return sb.toString()
-        }
     }
 }
