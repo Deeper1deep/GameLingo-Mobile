@@ -92,8 +92,10 @@ object EgyptianFewShot {
         """\b(watch out|careful|behind you|don't|do not|stop|wait|danger|trap)\b""",
         RegexOption.IGNORE_CASE,
     )
+    // Contractions spelled out: a bare "n't" alternative can never match
+    // after a word character ("don't"), so it must not stand alone here.
     private val NEGATION_WORDS = Regex(
-        """\b(not|n't|never|no|nothing|nobody|cannot)\b""",
+        """\b(not|never|no|nothing|nobody|nowhere|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|ain't)\b""",
         RegexOption.IGNORE_CASE,
     )
     private val GAME_WORDS = Regex(
