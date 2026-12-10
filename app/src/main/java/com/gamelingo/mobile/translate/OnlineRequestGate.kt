@@ -120,11 +120,13 @@ class OnlineRequestGate(
         }
     }
 
-    /** Test support: forget the cooldown, backoff and peak counters of this gate. */
+    /** Test support: forget cooldown, backoff, peak and request-start history. */
     internal fun resetForTest() {
         cooldownUntil.set(0L)
         consecutive.set(0)
         peakInFlight.set(0)
+        synchronized(starts) { starts.clear() }
+        lastRealProvider = ProviderErrorInfo()
     }
 
     private fun throwIfCoolingDown() {

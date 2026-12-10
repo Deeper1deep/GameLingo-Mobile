@@ -3,6 +3,7 @@ package com.gamelingo.mobile.translate
 import androidx.test.core.app.ApplicationProvider
 import com.gamelingo.mobile.core.session.RequestState
 import com.gamelingo.mobile.core.session.TranslationSessionBus
+import com.gamelingo.mobile.data.local.HistoryWriteResult
 import com.gamelingo.mobile.data.local.TranslationHistoryDao
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.AppSettings
@@ -129,8 +130,14 @@ class TranslationCoordinatorRateLimitTest {
         val dao = Proxy.newProxyInstance(
             TranslationHistoryDao::class.java.classLoader, arrayOf(TranslationHistoryDao::class.java),
         ) { _, method, _ ->
-            if (method.name == "insert") historyInserts.incrementAndGet()
-            if (method.returnType == java.lang.Long.TYPE) 0L else null
+            when (method.name) {
+                "insert" -> { historyInserts.incrementAndGet(); 0L }
+                "insertAndPrune", "insertUnlessRecentDuplicate" -> {
+                    historyInserts.incrementAndGet(); HistoryWriteResult(1L, 0)
+                }
+                "updateAndPrune", "prune", "deleteOlderThan", "deleteBeyondLimit" -> 0
+                else -> if (method.returnType == java.lang.Long.TYPE) 0L else null
+            }
         } as TranslationHistoryDao
         val coordinator = TranslationCoordinator(
             hybridEngine = hybrid,

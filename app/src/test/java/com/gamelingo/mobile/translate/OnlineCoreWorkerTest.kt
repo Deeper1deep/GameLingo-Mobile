@@ -94,14 +94,14 @@ class OnlineCoreWorkerTest {
         val singles = ConcurrentLinkedQueue<String>()
         val batches = ConcurrentLinkedQueue<List<String>>()
         var limited = true
-        val w = worker(singles, batches) { lines ->
+        val w = worker(singles, batches, batch = { lines ->
             if (limited) {
                 limited = false
                 BatchResult(null, retry = lines, error = QuotaExceededException("429", retryAfterMs = 10_000L))
             } else {
                 BatchResult(ok)
             }
-        }
+        })
         w.start()
         w.enqueue("a", 0, subtitleId = 1, generation = 1)
         w.enqueue("b", 1, subtitleId = 2, generation = 1)
@@ -123,13 +123,13 @@ class OnlineCoreWorkerTest {
         val batches = ConcurrentLinkedQueue<List<String>>()
         val lost = ConcurrentLinkedQueue<Pair<String, String>>()
         var fail = true
-        val w = worker(singles, batches, lost = lost) {
+        val w = worker(singles, batches, lost = lost, batch = {
             if (fail) {
                 fail = false
                 throw IOException("boom")
             }
             BatchResult(ok)
-        }
+        })
         w.start()
         w.enqueue("a", 0, subtitleId = 1, generation = 1)
         w.enqueue("b", 1, subtitleId = 2, generation = 1)
@@ -224,7 +224,7 @@ class OnlineCoreWorkerTest {
             cooldown = { (until - testScheduler.currentTime).coerceAtLeast(0L) },
         )
         w.start()
-        w.enqueue("old", 0, subtitleId = 1, generation = 1)
+        w.enqueue("old", testScheduler.currentTime, subtitleId = 1, generation = 1)
         runCurrent()
         advanceTimeBy(120_000L)
         runCurrent()
@@ -243,7 +243,7 @@ class OnlineCoreWorkerTest {
             cooldown = { (until - testScheduler.currentTime).coerceAtLeast(0L) },
         )
         w2.start()
-        w2.enqueue("ancient", 0, subtitleId = 1, generation = 1)
+        w2.enqueue("ancient", testScheduler.currentTime, subtitleId = 1, generation = 1)
         runCurrent()
         advanceTimeBy(950_000L)
         runCurrent()

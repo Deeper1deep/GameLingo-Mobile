@@ -2,6 +2,7 @@ package com.gamelingo.mobile.translate
 
 import androidx.test.core.app.ApplicationProvider
 import com.gamelingo.mobile.core.session.TranslationSessionBus
+import com.gamelingo.mobile.data.local.HistoryWriteResult
 import com.gamelingo.mobile.data.local.TranslationHistoryDao
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.AppSettings
@@ -78,8 +79,14 @@ class CorruptOutputPipelineTest {
         val dao = Proxy.newProxyInstance(
             TranslationHistoryDao::class.java.classLoader, arrayOf(TranslationHistoryDao::class.java),
         ) { _, method, _ ->
-            if (method.name == "insert") inserts.incrementAndGet()
-            if (method.returnType == java.lang.Long.TYPE) 1L else null
+            when (method.name) {
+                "insert" -> { inserts.incrementAndGet(); 1L }
+                "insertAndPrune", "insertUnlessRecentDuplicate" -> {
+                    inserts.incrementAndGet(); HistoryWriteResult(1L, 0)
+                }
+                "updateAndPrune", "prune", "deleteOlderThan", "deleteBeyondLimit" -> 0
+                else -> if (method.returnType == java.lang.Long.TYPE) 1L else null
+            }
         } as TranslationHistoryDao
         val cache = TranslationCache()
         val coordinator = TranslationCoordinator(

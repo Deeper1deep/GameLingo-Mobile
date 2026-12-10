@@ -1,7 +1,9 @@
 package com.gamelingo.mobile.translate
 
 import androidx.test.core.app.ApplicationProvider
+import com.gamelingo.mobile.core.session.EngineWarmupState
 import com.gamelingo.mobile.core.session.TranslationSessionBus
+import com.gamelingo.mobile.data.local.HistoryWriteResult
 import com.gamelingo.mobile.data.local.TranslationHistoryDao
 import com.gamelingo.mobile.data.settings.AiMode
 import com.gamelingo.mobile.data.settings.AppSettings
@@ -114,7 +116,11 @@ class BatchFallbackCoordinatorTest {
         val dao = Proxy.newProxyInstance(
             TranslationHistoryDao::class.java.classLoader, arrayOf(TranslationHistoryDao::class.java),
         ) { _, method, _ ->
-            if (method.returnType == java.lang.Long.TYPE) 1L else null
+            when (method.name) {
+                "insertAndPrune", "insertUnlessRecentDuplicate" -> HistoryWriteResult(1L, 0)
+                "updateAndPrune", "prune", "deleteOlderThan", "deleteBeyondLimit" -> 0
+                else -> if (method.returnType == java.lang.Long.TYPE) 1L else null
+            }
         } as TranslationHistoryDao
         val cache = TranslationCache()
         val created = TranslationCoordinator(
@@ -131,16 +137,29 @@ class BatchFallbackCoordinatorTest {
         TranslationSessionBus.onSessionStarted()
         created.start()
         coordinator = created
-        Thread.sleep(800)
+        // No fixed sleep: wait until the line collector is actually
+        // subscribed (the SharedFlow does not replay) and warm-up finished.
+        assertTrue(
+            "coordinator never became ready",
+            waitUntil {
+                TranslationSessionBus.ocrLines.subscriptionCount.value > 0 &&
+                    TranslationSessionBus.engineWarmup.value == EngineWarmupState.READY
+            },
+        )
         return cache
     }
 
     /** First line occupies the consumer so the next two really form a batch. */
-    private fun driveBatch(first: String, second: String, third: String) {
+    private fun driveBatch(online: ScriptedOnline, first: String, second: String, third: String) {
         TranslationSessionBus.onNewLine(first, System.currentTimeMillis())
-        Thread.sleep(100)
+        // Wait for the expected state, not a fixed delay: the first line's
+        // single request is in flight (600ms latency), so the next two
+        // queue behind it and form one batch.
+        assertTrue(
+            "first line never reached the online engine",
+            waitUntil { online.singleCalls.get() >= 1 },
+        )
         TranslationSessionBus.onNewLine(second, System.currentTimeMillis())
-        Thread.sleep(100)
         TranslationSessionBus.onNewLine(third, System.currentTimeMillis())
     }
 
@@ -153,7 +172,7 @@ class BatchFallbackCoordinatorTest {
         val local = ScriptedLocal()
         val cache = start(online, local)
 
-        driveBatch("First line here", "Second line here", "Third line here")
+        driveBatch(online, "First line here", "Second line here", "Third line here")
         assertTrue(
             "batch lines never answered locally",
             waitUntil { TranslationSessionBus.translatedLine.value?.original == "Third line here" },
@@ -180,7 +199,7 @@ class BatchFallbackCoordinatorTest {
         val local = ScriptedLocal()
         start(online, local)
 
-        driveBatch("Opening line here", "Wait 3 seconds", "Are you ready?")
+        driveBatch(online, "Opening line here", "Wait 3 seconds", "Are you ready?")
         assertTrue(
             "corrected batch line never shown",
             waitUntil { TranslationSessionBus.translatedLine.value?.original == "Are you ready?" },

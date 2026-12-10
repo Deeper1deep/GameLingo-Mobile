@@ -52,8 +52,12 @@ class TextStabilityTracker(
         // revealing, or OCR dropping the tail) or that changed the numbers
         // or negation is a NEW form of the line: it restarts the streak and
         // must be confirmed by one more reading, however long it is.
-        val changedForm = similar && previous != null &&
-            (MeaningfulTextChange.prefixLengthChange(previous, key) ||
+        // Prefix growth is checked independently of similarity: a line that
+        // grew by more than the similarity threshold allows is exactly the
+        // typewriter case, and gating it on `similar` let it pass as stable.
+        val prefixChange = previous?.let { MeaningfulTextChange.prefixLengthChange(it, key) } == true
+        val changedForm = prefixChange ||
+            (similar && previous != null &&
                 MeaningfulTextChange.numbersOrNegationChanged(previous, key))
         if (similar && !changedForm) {
             consecutive += 1

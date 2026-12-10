@@ -35,7 +35,11 @@ class GeminiTranslationEngineTest {
     private fun engine(
         apiKey: String,
         api: GeminiApi,
-    ) = GeminiTranslationEngine(api, FakeSettingsRepository(AppSettings(onlineApiKey = apiKey)))
+    ) = GeminiTranslationEngine(api, FakeSettingsRepository(AppSettings(onlineApiKey = apiKey))).also {
+        // Isolated gate: never inherit the shared gate's cooldown or
+        // request-start budget from another test class.
+        it.gate = OnlineRequestGate()
+    }
 
     @Test
     fun `missing key fails before any network call`() = runTest {

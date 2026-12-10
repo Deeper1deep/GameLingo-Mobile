@@ -60,7 +60,7 @@ class OnlineCoreFixesTest {
     // ---- Egyptian glued negation ----
 
     @Test fun `egyptian glued negation counts as negation`() {
-        for (answer in listOf("معرفش", "مقدرش أعمل كده", "ماعرفش حاجة", "مفيش حد هنا", "محدش جه", "هو مجاش", "ماينفعش كده")) {
+        for (answer in listOf("معرفش", "مقدرش أعمل كده", "ماعرفش حاجة", "مفيش حد هنا", "محدش جه", "هو مجاش", "ماينفعش كده", "مايقدرش ييجي", "مايعرفش حاجة", "ميفهمش كده", "مايشوفش حد")) {
             val issues = TranslationQualityGate.inspect("I don't know", answer).issues
             assertFalse("$answer flagged", TranslationQualityGate.Issue.NEGATION_LOST in issues)
         }
