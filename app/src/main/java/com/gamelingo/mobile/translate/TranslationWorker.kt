@@ -501,17 +501,23 @@ class TranslationWorker(
                     wakeup.receive()
                     continue
                 }
-                // Fresh-first: a line that already left the screen must not
-                // spend the next provider request ahead of the line the
-                // user is looking at now. Under fast dialogue strict FIFO
-                // translated gone lines while the live one expired behind
-                // them. The superseded line is deferred to the back (it
-                // still reaches the history), bounded by MAX_DEFERRALS so
+                // Fresh-first, deep backlog only: when more lines are
+                // waiting than one batch can carry, a line that already
+                // left the screen must not spend the next provider request
+                // ahead of the line the user is looking at now; under fast
+                // dialogue strict FIFO translated gone lines while the
+                // live one expired behind them. Within one batch the live
+                // line is NOT delayed by its predecessors (same request),
+                // so normal bursts keep dialogue order and context. The
+                // superseded line is deferred to the back (it still
+                // reaches the history), bounded by MAX_DEFERRALS so
                 // continuous dialogue cannot starve it forever. When every
                 // waiting line is superseded, FIFO order is kept.
                 if (request.deferrals < MAX_DEFERRALS && !isRelevant(request)) {
-                    val freshWaiting = synchronized(queueLock) { queue.any { isRelevant(it) } }
-                    if (freshWaiting) {
+                    val freshBeyondBatch = synchronized(queueLock) {
+                        queue.size >= maxBatchLines && queue.any { isRelevant(it) }
+                    }
+                    if (freshBeyondBatch) {
                         synchronized(queueLock) {
                             queue.addLast(request.copy(deferrals = request.deferrals + 1))
                         }

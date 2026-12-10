@@ -49,7 +49,43 @@ class OnlineSpeedPhase2Test {
         val w = worker(
             singles,
             batches,
-            // Only subtitle 3 is still on screen; 2 already left it.
+            // Only the last subtitle is still on screen.
+            relevant = { it.subtitleId == 1L || it.subtitleId == 10L },
+            single = {
+                if (first) {
+                    first = false
+                    gate.await()
+                }
+                ok
+            },
+        )
+        w.start()
+        w.enqueue("live one", 0, subtitleId = 1, generation = 1)
+        runCurrent()
+        // Deep backlog: eight superseded lines ahead of the live one, more
+        // than one batch carries.
+        for (i in 2..9) w.enqueue("gone $i", i.toLong(), subtitleId = i.toLong(), generation = 1)
+        w.enqueue("live now", 10, subtitleId = 10, generation = 1)
+        gate.complete(Unit)
+        runCurrent()
+        // The live line leads the next batch instead of expiring behind a
+        // full batch of gone lines; every superseded line is still
+        // translated afterwards (history), never dropped.
+        assertEquals(listOf("live one"), singles.toList())
+        assertEquals("live now", batches.first().first())
+        assertEquals(9, batches.sumOf { it.size })
+        assertEquals(0, w.currentStatus().lostLines)
+        w.stop()
+    }
+
+    @Test fun `a normal burst keeps dialogue order within one batch`() = runTest {
+        val singles = ConcurrentLinkedQueue<String>()
+        val batches = ConcurrentLinkedQueue<List<String>>()
+        val gate = CompletableDeferred<Unit>()
+        var first = true
+        val w = worker(
+            singles,
+            batches,
             relevant = { it.subtitleId != 2L },
             single = {
                 if (first) {
@@ -62,16 +98,12 @@ class OnlineSpeedPhase2Test {
         w.start()
         w.enqueue("live one", 0, subtitleId = 1, generation = 1)
         runCurrent()
-        w.enqueue("already gone", 1, subtitleId = 2, generation = 1)
+        w.enqueue("just gone", 1, subtitleId = 2, generation = 1)
         w.enqueue("live now", 2, subtitleId = 3, generation = 1)
         gate.complete(Unit)
         runCurrent()
-        // The live line jumps the superseded one (they then share one batch
-        // request, live first); the superseded line is still translated
-        // (history), never dropped.
-        assertEquals(listOf("live one"), singles.toList())
-        assertEquals(listOf(listOf("live now", "already gone")), batches.toList())
-        assertEquals(0, w.currentStatus().lostLines)
+        // Same request either way: order (and context) is preserved.
+        assertEquals(listOf(listOf("just gone", "live now")), batches.toList())
         w.stop()
     }
 
