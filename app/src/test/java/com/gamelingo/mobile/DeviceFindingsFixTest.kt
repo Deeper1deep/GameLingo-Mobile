@@ -177,7 +177,7 @@ class DeviceFindingsFixTest {
         val prompt = LocalPromptBuilder.build(request)
         assertTrue(prompt.contains("Target: Egyptian Arabic"))
         assertTrue(prompt.contains("bro = صاحبي"))
-        assertTrue(prompt.contains("تحفة"))
+        assertTrue(prompt.contains("جامد"))
         val msa = LocalPromptBuilder.build(
             request.copy(arabicMode = ArabicTranslationMode.MODERN_STANDARD_ARABIC),
         )
@@ -186,25 +186,30 @@ class DeviceFindingsFixTest {
     }
 
     @Test
-    fun `short plain lines get a trimmed few-shot set, slang keeps full`() {
+    fun `short plain lines get short anchors first, slang keeps full`() {
+        // Round 2: the trimmed set leaked MSA on short lines, so short
+        // dialogue now anchors on SHORT examples at full count.
         val plain = EgyptianFewShot.select(
             "Hold on a second.",
             ArabicTranslationMode.EGYPTIAN_ARABIC,
         )
-        assertTrue(plain.size <= EgyptianFewShot.SHORT_LINE_MAX_EXAMPLES)
+        assertEquals(
+            com.gamelingo.mobile.translate.local.FewShotExample.Category.SHORT,
+            plain.first().category,
+        )
         val slang = EgyptianFewShot.select(
             "Bro, I'm telling you, this place is the shit.",
             ArabicTranslationMode.EGYPTIAN_ARABIC,
         )
-        assertTrue(slang.any { it.egyptian.contains("تحفة") })
+        assertTrue(slang.any { it.egyptian.contains("جامد") })
     }
 
     @Test
-    fun `dictionary v6 turns device msa output egyptian`() {
+    fun `dictionary v7 turns device msa output egyptian`() {
         val stream = javaClass.classLoader?.getResourceAsStream("egyptian_dictionary.json")
             ?: error("test resource missing: egyptian_dictionary.json")
         val dictionary = EgyptianDictionary.load(stream.bufferedReader().use { it.readText() })
-        assertEquals(6, dictionary.version)
+        assertEquals(7, dictionary.version)
         assertEquals(
             "هروح لوحدي بس.",
             dictionary.toEgyptian("I'll just go out on my own.", "سأذهب بمفردي فقط."),

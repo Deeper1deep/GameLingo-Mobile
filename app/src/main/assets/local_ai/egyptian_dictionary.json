@@ -1,6 +1,6 @@
 {
-  "version": 6,
-  "notes": "v6: device findings - stronger MSA->Egyptian function-word map, slang traps (bro/bullshit/the shit/fuck with), Lucia/Jason names; v5: Egyptian gaming glossary + character names + idiom overrides; v4: health kit, civilians, military terms; v3: gaming world layers; v2: layered mode-aware glossaries.",
+  "version": 7,
+  "notes": "v7: 0.9.6 device round 2 - short-line Egyptian overrides, idiom traps (settle up/the shit/i get it), MSA-leak map (أن-frame, نعم/حقا/إنهم), name-variant safety; v6: device findings - stronger MSA->Egyptian function-word map, slang traps (bro/bullshit/the shit/fuck with), Lucia/Jason names; v5: Egyptian gaming glossary + character names + idiom overrides; v4: health kit, civilians, military terms; v3: gaming world layers; v2: layered mode-aware glossaries.",
   "line_overrides": [
     {
       "en": "holy shit!",
@@ -173,6 +173,62 @@
     {
       "en": "this is bullshit!",
       "ar": "ده كلام فاضي!"
+    },
+    {
+      "en": "yeah? damn.",
+      "ar": "إيه؟ يا ساتر."
+    },
+    {
+      "en": "yeah?",
+      "ar": "إيه؟"
+    },
+    {
+      "en": "really?",
+      "ar": "بجد؟"
+    },
+    {
+      "en": "they're late.",
+      "ar": "هما متأخرين."
+    },
+    {
+      "en": "uhh, sorry about that.",
+      "ar": "آه، معلش على كده."
+    },
+    {
+      "en": "damn.",
+      "ar": "يا ساتر."
+    },
+    {
+      "en": "damn!",
+      "ar": "يا ساتر!"
+    },
+    {
+      "en": "shit...",
+      "ar": "خرا..."
+    },
+    {
+      "en": "ain't nothin' gonna change.",
+      "ar": "مفيش حاجة هتتغير."
+    },
+    {
+      "en": "i get it. it's no problem.",
+      "ar": "فهمت، مفيش مشكلة."
+    },
+    {
+      "en": "show it to me, let me see.",
+      "ar": "ورّيهولي، خلّيني أشوف."
+    },
+    {
+      "en": "make it two and the menu.",
+      "ar": "خليهم اتنين وهات المنيو."
+    },
+    {
+      "en": "mm-hmm.",
+      "ar": "مممم."
+    },
+    {
+      "en": "you don't want a leche caliente, or something?",
+      "ar": "إنت مش عايز ليتشي كالينتي ولا حاجة؟"
     }
   ],
   "terms": [
@@ -1073,6 +1129,118 @@
     {
       "msa": "مياه ثلج أخرى",
       "egy": "مية ساقعة تانية"
+    },
+    {
+      "msa": "هو الترف",
+      "egy": "ده جامد"
+    },
+    {
+      "msa": "هو الطرف",
+      "egy": "ده جامد"
+    },
+    {
+      "msa": "الترف",
+      "egy": "خرا"
+    },
+    {
+      "msa": "انها مش مشكلة",
+      "egy": "مفيش مشكلة"
+    },
+    {
+      "msa": "إنها مش مشكلة",
+      "egy": "مفيش مشكلة"
+    },
+    {
+      "msa": "نعيش مع أي مكان",
+      "egy": "نروح أي مكان"
+    },
+    {
+      "msa": "أن يخطئ",
+      "egy": "ليتشي كالينتي"
+    },
+    {
+      "msa": "اجعلها التائمة",
+      "egy": "خليهم اتنين وهات المنيو"
+    },
+    {
+      "msa": "التائمة",
+      "egy": "المنيو"
+    },
+    {
+      "msa": "خليني أن أرى",
+      "egy": "خليني أشوف"
+    },
+    {
+      "msa": "يمكنك أن تنظر",
+      "egy": "تقدر تبص"
+    },
+    {
+      "msa": "طوال النهاردة",
+      "egy": "طول اليوم"
+    },
+    {
+      "msa": "أنت تحدق في دي النافذة",
+      "egy": "إنت بتبص على الشباك ده"
+    },
+    {
+      "msa": "تحدق",
+      "egy": "بتبص"
+    },
+    {
+      "msa": "النافذة",
+      "egy": "الشباك"
+    },
+    {
+      "msa": "لا يمانع في أخذ الطاولة",
+      "egy": "معندوش مشكلة تاخد الترابيزة"
+    },
+    {
+      "msa": "لا يمانع",
+      "egy": "معندوش مشكلة"
+    },
+    {
+      "msa": "لكنك تعرف",
+      "egy": "بس إنت عارف"
+    },
+    {
+      "msa": "لا أحب أن أفعل",
+      "egy": "مش حابب أعمل"
+    },
+    {
+      "msa": "رئيسي أخبرني",
+      "egy": "مديري قالي"
+    },
+    {
+      "msa": "أخبرني",
+      "egy": "قالي"
+    },
+    {
+      "msa": "إنهم متأخرون",
+      "egy": "هما متأخرين"
+    },
+    {
+      "msa": "آسف لذلك",
+      "egy": "آسف على كده"
+    },
+    {
+      "msa": "لذلك",
+      "egy": "عشان كده"
+    },
+    {
+      "msa": "حقا",
+      "egy": "بجد"
+    },
+    {
+      "msa": "نعم",
+      "egy": "أيوه"
+    },
+    {
+      "msa": "فتاة",
+      "egy": "بنت"
+    },
+    {
+      "msa": "لا شيء",
+      "egy": "مفيش حاجة"
     }
   ],
   "profanity_upgrades": [
@@ -1339,7 +1507,7 @@
     },
     {
       "en": "the shit",
-      "ar": "تحفة"
+      "ar": "جامد أوي"
     },
     {
       "en": "fuck with",
@@ -1348,6 +1516,26 @@
     {
       "en": "bro",
       "ar": "صاحبي"
+    },
+    {
+      "en": "settle up",
+      "ar": "يدفع الحساب"
+    },
+    {
+      "en": "i get it",
+      "ar": "فهمت"
+    },
+    {
+      "en": "no problem",
+      "ar": "مفيش مشكلة"
+    },
+    {
+      "en": "leche caliente",
+      "ar": "ليتشي كالينتي"
+    },
+    {
+      "en": "is the shit",
+      "ar": "جامد أوي"
     }
   ],
   "gaming_slang": [

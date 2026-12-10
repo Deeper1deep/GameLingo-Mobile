@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "idioms": [
     {
       "en": "see you around",
@@ -234,6 +234,30 @@
       "meaning_en": "no help will come",
       "ar_msa": "أنت وحدك الآن",
       "ar_egy": "إنت لوحدك دلوقتي"
+    },
+    {
+      "en": "settle up",
+      "meaning_en": "pay the bill / pay what you owe",
+      "ar_msa": "يدفع الحساب",
+      "ar_egy": "يدفع الحساب"
+    },
+    {
+      "en": "the shit",
+      "meaning_en": "positive slang: excellent, the best",
+      "ar_msa": "الأفضل",
+      "ar_egy": "جامد أوي"
+    },
+    {
+      "en": "i get it",
+      "meaning_en": "I understand",
+      "ar_msa": "فهمت",
+      "ar_egy": "فهمت"
+    },
+    {
+      "en": "fuck with",
+      "meaning_en": "deal with / go to / mess with (context)",
+      "ar_msa": "يتعامل مع",
+      "ar_egy": "يروح / يتعامل مع"
     }
   ],
   "phrasal_verbs": [
@@ -666,6 +690,24 @@
       "meaning_en": "asking about the plan",
       "ar_msa": "ما الخطة",
       "ar_egy": "إيه الخطة"
+    },
+    {
+      "en": "no problem",
+      "meaning_en": "it's fine, don't worry",
+      "ar_msa": "لا مشكلة",
+      "ar_egy": "مفيش مشكلة"
+    },
+    {
+      "en": "really?",
+      "meaning_en": "surprise: is that true?",
+      "ar_msa": "حقًا؟",
+      "ar_egy": "بجد؟"
+    },
+    {
+      "en": "ain't nothin' gonna change",
+      "meaning_en": "nothing will change",
+      "ar_msa": "لن يتغير شيء",
+      "ar_egy": "مفيش حاجة هتتغير"
     }
   ]
 }

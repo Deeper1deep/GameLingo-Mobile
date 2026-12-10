@@ -39,12 +39,79 @@ object LocalTerminologyEnforcer {
 
     fun isCommonWord(term: String): Boolean = term.trim().lowercase() in COMMON_WORDS
 
+    /**
+     * Arabic spellings the model alternates between for one pinned name
+     * (device: Lucia came out لوسيا in some lines, لويسا in others).
+     * When a rendering is pinned, every known variant is rewritten to it
+     * in output AND in the translated context fed back to the model, so
+     * the inconsistency cannot re-teach itself line after line.
+     */
+    private val NAME_VARIANTS: Map<String, List<String>> = mapOf(
+        "lucia" to listOf("لويسا", "لوشيا", "لوسيا"),
+        "jason" to listOf("جيسون", "جايسون", "جاسون"),
+        "franklin" to listOf("فرانكلين", "فرانكلن"),
+        "niko" to listOf("نيكو", "نيكولاي"),
+        "ellie" to listOf("إيلي", "ايلي", "إلي"),
+        "joel" to listOf("جويل", "جوئل"),
+        "arthur" to listOf("آرثر", "ارثر", "أرثر"),
+        "lamar" to listOf("لامار", "لمار"),
+    )
+
+    /** Rewrites known Arabic variants of pinned names to the pinned form. */
+    fun normalizeNameVariants(text: String, glossary: Map<String, String>): String {
+        var out = text
+        for ((en, pinned) in glossary) {
+            if (pinned.isBlank()) continue
+            val variants = NAME_VARIANTS[en.trim().lowercase()] ?: continue
+            for (variant in variants) {
+                if (variant == pinned) continue
+                out = replaceArabicWord(out, variant, pinned)
+            }
+        }
+        return out
+    }
+
+    private fun replaceArabicWord(text: String, from: String, to: String): String =
+        Regex("(?<![\\p{IsArabic}])" + Regex.escape(from) + "(?![\\p{IsArabic}])")
+            .replace(text, to)
+
+    /**
+     * Interjections the model leaves in Latin with broken punctuation
+     * (device: "MM-HMM." -> ".MM-HMM"). Whole-line (after an optional
+     * speaker label) mapping only; never touches real sentences.
+     */
+    private val INTERJECTIONS: Map<String, String> = mapOf(
+        "mm-hmm" to "مممم.",
+        "mm hmm" to "مممم.",
+        "mhm" to "مممم.",
+        "uh-huh" to "أيوه.",
+        "hmm" to "ممم.",
+        "uhh" to "آه.",
+        "uh" to "آه.",
+    )
+
+    private fun interjectionFor(source: String): String? {
+        val body = source.substringAfter(':', source).trim()
+            .trim('.', '!', '?', '…', '"').lowercase()
+        return INTERJECTIONS[body]
+    }
+
     /** Returns [output] with speaker label and pinned terms enforced. */
     fun enforce(request: TranslationRequest, output: String): String {
         var out = output.trim()
         if (out.isEmpty()) return output
+        // Stray quotes the model wraps around Arabic words
+        // (لا تتغير "لا شيء".) — the prompt already bans quotes, and a
+        // subtitle line never needs them.
+        out = out.replace(Regex("[\"“”«»]"), "").replace(Regex("\\s+"), " ").trim()
+        interjectionFor(request.text)?.let { mapped ->
+            // Keep the speaker-label policy, replace the body wholesale.
+            out = enforceSpeakerLabel(request, mapped)
+            return normalizeNameVariants(out, request.glossary)
+        }
         out = enforceSpeakerLabel(request, out)
         out = enforceGlossaryTerms(request, out)
+        out = normalizeNameVariants(out, request.glossary)
         return out
     }
 

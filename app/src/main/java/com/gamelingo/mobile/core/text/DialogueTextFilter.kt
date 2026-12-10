@@ -78,19 +78,74 @@ object DialogueTextFilter {
     fun clean(raw: String): Result {
         var text = raw.replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty()) return Result.Reject(Kind.FRAGMENT)
-        // Leading stage direction ("[bell jingles] Customer: ...") is not
-        // dialogue; drop it so it cannot derail the line or its label.
-        val stage = Regex("""^\[[^\]]{1,40}\]\s*""").find(text)
-        if (stage != null && text.length > stage.range.last + 1) {
-            text = text.substring(stage.range.last + 1).trim()
-        }
-        if (isFragment(text)) return Result.Reject(Kind.FRAGMENT)
+        // Stage directions are not dialogue wherever they sit: leading
+        // ("[bell jingles] Customer: ..."), trailing ("ATE [toilet
+        // flushes]"), mid-line, and UNCLOSED leading ones from OCR
+        // ("[bell jingles Customer: ..." became the label عميل جينجلز).
+        text = stripStageDirections(text)
+        if (text.isEmpty() || isFragment(text)) return Result.Reject(Kind.FRAGMENT)
 
         stripCreditsPrefix(text)?.let { return Result.Keep(it, strippedPrefix = true) }
 
         if (isNameRun(text)) return Result.Reject(Kind.CREDITS_NAME_RUN)
         return Result.Keep(text)
     }
+
+
+    /** Words that mark a bracketed span as a stage direction, not UI text. */
+    private val STAGE_WORDS = setOf(
+        "bell", "jingles", "jingle", "toilet", "flushes", "flush", "sighs",
+        "sigh", "laughs", "laughing", "chuckles", "door", "slams", "phone",
+        "rings", "ringing", "music", "plays", "gunshot", "gunshots", "siren",
+        "sirens", "engine", "revving", "tires", "screech", "knocking",
+        "knock", "coughs", "coughing", "breathing", "panting", "sobbing",
+        "crying", "screaming", "shouting", "whispering", "murmuring",
+        "applause", "cheering", "static", "beep", "beeping", "alarm",
+        "thunder", "rain", "wind", "birds", "chirping", "dog", "barking",
+        "indistinct", "unintelligible", "inaudible", "muffled", "distant",
+        "overlapping", "chatter", "crowd", "gasps", "gasp", "groans",
+        "grunts", "snoring", "yawning", "sneezes", "hiccups", "vomiting",
+        "splash", "splashing", "footsteps", "creaking", "buzzing", "humming",
+    )
+
+    private fun isStageSpan(span: String): Boolean {
+        val words = span.lowercase().split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 5) return false
+        if (words.any { it in setOf("press", "button", "hold", "tap", "click") }) return false
+        return words.any { it in STAGE_WORDS }
+    }
+
+    /**
+     * Removes bracketed stage directions (closed anywhere, unclosed at
+     * the start before a speaker label). Bracketed UI ("[Press X]") and
+     * bracketed dialogue survive: only spans containing a direction word
+     * are dropped.
+     */
+    internal fun stripStageDirections(text: String): String {
+        var out = Regex("""\[([^\]]{1,60})\]""").replace(text) { match ->
+            if (isStageSpan(match.groupValues[1])) " " else match.value
+        }
+        // Unclosed leading direction: "[bell jingles Customer: ..." — the
+        // closing bracket was lost to OCR and the direction words would
+        // otherwise be absorbed into the speaker label.
+        val unclosed = Regex("""^\[([A-Za-z][A-Za-z ]{1,40}?)\s+(?=[A-Z][A-Za-z ]{0,30}:)""")
+            .find(out)
+        if (unclosed != null && isStageSpan(unclosed.groupValues[1])) {
+            out = out.substring(unclosed.range.last + 1)
+        }
+        // A lone unclosed direction with nothing after it.
+        val lone = Regex("""^\[([^\]]{1,60})$""").find(out.trim())
+        if (lone != null && isStageSpan(lone.groupValues[1])) return ""
+        return out.replace(Regex("\\s+"), " ").trim()
+            .trimStart(',', ';').trim()
+    }
+
+    /** Short all-caps tokens that ARE real one-word dialogue. */
+    private val SHORT_DIALOGUE_WORDS = setOf(
+        "ok", "no", "yes", "run", "go", "stop", "wait", "help", "damn",
+        "shit", "wow", "hey", "bye", "die", "fire", "down", "back", "now",
+        "why", "what", "who", "how", "oh", "ah", "ow", "ha",
+    )
 
     /**
      * "INMAT)" shape: a single token with an unbalanced closing bracket, or
@@ -109,6 +164,21 @@ object DialogueTextFilter {
             // All-caps gibberish with digits/underscores is a UI fragment,
             // not a shouted word ("STOP!" stays: pure letters + '!').
             if (token.any { it.isDigit() || it == '_' } && token.none { it.isLowerCase() }) return true
+        }
+        // Minimum-meaningful-token rule (device: bare "TE" and
+        // "ATE [toilet flushes]" became log entries): a line whose every
+        // token is a tiny all-caps fragment with no sentence word is OCR
+        // debris, not dialogue. Real shouted words are allowlisted.
+        val wordTokens = tokens.map { it.trim('.', ',', '!', '?', '"', '(', ')', '[', ']') }
+            .filter { it.isNotEmpty() }
+        if (wordTokens.isNotEmpty() && wordTokens.size <= 2 &&
+            wordTokens.all { token ->
+                token.length <= 3 && token.none { it.isLowerCase() } &&
+                    token.lowercase() !in SHORT_DIALOGUE_WORDS &&
+                    token.lowercase() !in SENTENCE_WORDS
+            }
+        ) {
+            return true
         }
         return false
     }
