@@ -71,9 +71,10 @@ class OnlineSpeedPhase2Test {
         // The live line leads the next batch instead of expiring behind a
         // full batch of gone lines; every superseded line is still
         // translated afterwards (history), never dropped.
-        assertEquals(listOf("live one"), singles.toList())
         assertEquals("live now", batches.first().first())
-        assertEquals(9, batches.sumOf { it.size })
+        assertEquals(8, batches.sumOf { it.size })
+        // The last superseded line follows as a single; nothing is dropped.
+        assertEquals(listOf("live one", "gone 9"), singles.toList())
         assertEquals(0, w.currentStatus().lostLines)
         w.stop()
     }
