@@ -66,6 +66,34 @@ class TranslationCoordinator @Inject constructor(
     /** Last user timeout seen, so the worker watchdog can size its deadline. */
     @Volatile private var lastKnownTimeoutMs: Long = 0L
 
+    /** Context entries as prompt pairs; speaker only from an explicit label. */
+    private fun contextPairsOf(
+        entries: List<com.gamelingo.mobile.core.context.ContextMemory.ContextEntry>,
+    ): List<DialogueContextLine> = entries.map { entry ->
+        DialogueContextLine(
+            original = entry.original,
+            translated = entry.translated,
+            speaker = SpeakerNameExtractor.speakerOf(entry.original),
+        )
+    }
+
+    /**
+     * The prompt version that actually produced (or will produce) a result:
+     * the local model's own prompt shape for the local engine, the cloud
+     * mandate otherwise. Keying both under one version would serve stale
+     * literal local output after a local prompt upgrade.
+     */
+    private fun promptVersionForEngine(
+        engineId: String,
+        mode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,
+    ): Int = if (baseEngineId(engineId) ==
+        com.gamelingo.mobile.translate.local.TranslateGemmaEngine.ENGINE_ID
+    ) {
+        LocalPrompts.VERSION
+    } else {
+        ArabicStylePrompt.promptVersionFor(mode)
+    }
+
     /**
      * Test support: end this coordinator's collectors so it cannot keep
      * consuming the shared bus, WAITING for them to actually finish.
@@ -866,34 +894,6 @@ class TranslationCoordinator @Inject constructor(
      * own pinned terms: a user term WINS over the bundled rendering of the
      * same source term, because a name the user pinned is a promise.
      */
-    /** Context entries as prompt pairs; speaker only from an explicit label. */
-    private fun contextPairsOf(
-        entries: List<com.gamelingo.mobile.core.context.ContextMemory.ContextEntry>,
-    ): List<DialogueContextLine> = entries.map { entry ->
-        DialogueContextLine(
-            original = entry.original,
-            translated = entry.translated,
-            speaker = SpeakerNameExtractor.speakerOf(entry.original),
-        )
-    }
-
-    /**
-     * The prompt version that actually produced (or will produce) a result:
-     * the local model's own prompt shape for the local engine, the cloud
-     * mandate otherwise. Keying both under one version would serve stale
-     * literal local output after a local prompt upgrade.
-     */
-    private fun promptVersionForEngine(
-        engineId: String,
-        mode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,
-    ): Int = if (baseEngineId(engineId) ==
-        com.gamelingo.mobile.translate.local.TranslateGemmaEngine.ENGINE_ID
-    ) {
-        LocalPrompts.VERSION
-    } else {
-        ArabicStylePrompt.promptVersionFor(mode)
-    }
-
     private fun mergedGlossary(
         text: String,
         mode: com.gamelingo.mobile.data.settings.ArabicTranslationMode,

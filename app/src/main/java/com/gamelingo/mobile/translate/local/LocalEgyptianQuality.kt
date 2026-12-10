@@ -276,8 +276,8 @@ object LocalQualityCheck {
     fun check(request: TranslationRequest, output: String): Result {
         val issues = LinkedHashSet<Issue>()
         val gate = TranslationQualityGate.inspect(request.text, output, request.arabicMode)
-        if (TranslationQualityGate.LocalQualityCheck.Issue.NEGATION_LOST in gate.issues) issues += LocalQualityCheck.Issue.NEGATION_LOST
-        if (TranslationQualityGate.LocalQualityCheck.Issue.NUMBER_LOST in gate.issues) issues += LocalQualityCheck.Issue.NUMBER_LOST
+        if (TranslationQualityGate.Issue.NEGATION_LOST in gate.issues) issues += LocalQualityCheck.Issue.NEGATION_LOST
+        if (TranslationQualityGate.Issue.NUMBER_LOST in gate.issues) issues += LocalQualityCheck.Issue.NUMBER_LOST
         if (TranslationQualityGate.Issue.EMPTY in gate.issues) issues += Issue.EMPTY
         if (TranslationQualityGate.Issue.UNTRANSLATED in gate.issues) issues += Issue.UNTRANSLATED
 
